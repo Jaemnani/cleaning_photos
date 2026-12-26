@@ -155,6 +155,17 @@ def test_apply_all_respects_user_overrides(app, root):
     assert (root / "b_blur.jpg").exists() and not (root / "a_sharp.jpg").exists()
 
 
+def test_undo_returns_group_to_review(app, root):
+    burst(root)
+    app.scan()
+    before = app.groups()
+    done = app.post("groups/resolve-all", library_id=app.lib)
+    assert app.groups()["total"] == 0
+    app.post("groups/undo", restore=done["done"], unkeep=done["newly_kept"])
+    assert app.groups() == before
+    assert (root / "b_blur.jpg").exists()
+
+
 def test_live_photo_moves_as_one_but_real_video_does_not(app, root):
     photo = save(root / "IMG_1.HEIC", scene(1), "2024:05:01 10:00:00", format="HEIF")
     (root / "IMG_1.MOV").write_bytes(b"live")

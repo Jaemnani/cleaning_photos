@@ -50,6 +50,11 @@ class ResolveIn(BaseModel):
     trash: list[int]
 
 
+class UndoIn(BaseModel):
+    restore: list[int]
+    unkeep: list[int]
+
+
 class ResolveAllIn(BaseModel):
     library_id: int
     sensitivity: Sensitivity = "normal"
@@ -316,8 +321,9 @@ def create_app(data_dir: Path, password: str | None = None,
     def resolve_ids(keep: list[int], drop: list[int]) -> dict:
         result = each(drop, lambda con, pid: trash.move_to_trash(con, pid, trash_dir))
         with db.connect() as con:
-            con.executemany("UPDATE photos SET kept = 1 WHERE id = ? AND status = 'active'",
-                            [(pid,) for pid in keep])
+            result["newly_kept"] = [pid for pid in keep if con.execute(
+                "UPDATE photos SET kept = 1 WHERE id = ? AND status = 'active' AND kept = 0",
+                (pid,)).rowcount]
         return result
 
     @app.post("/api/groups/resolve")
@@ -326,6 +332,16 @@ def create_app(data_dir: Path, password: str | None = None,
             raise HTTPException(400, "같은 사진을 남기면서 버릴 수 없습니다")
         with exclusive_guard():
             return resolve_ids(body.keep, body.trash)
+
+    @app.post("/api/groups/undo")
+    def undo(body: UndoIn):
+        """resolve가 돌려준 done과 newly_kept를 받아 검토 전 상태로 되돌린다."""
+        with exclusive_guard():
+            result = each(body.restore, trash.restore)
+            with db.connect() as con:
+                con.executemany("UPDATE photos SET kept = 0 WHERE id = ? AND status = 'active'",
+                                [(pid,) for pid in result["done"] + body.unkeep])
+            return result
 
     @app.post("/api/groups/resolve-all")
     def resolve_all(body: ResolveAllIn):

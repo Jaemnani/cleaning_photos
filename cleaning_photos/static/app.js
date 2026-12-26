@@ -244,115 +244,301 @@ async function renderBrowse(view, token) {
 }
 
 // ---------------------------------------------------------------- 정리
+// 왼쪽은 날짜별 묶음 목록, 오른쪽은 고른 묶음을 크게 비교하는 화면이다.
 
-async function renderClean(view, token, offset = 0) {
+const undoStack = [];            // { token, groups, restore, unkeep }
+let clean = null;                // 지금 떠 있는 정리 화면
+
+const dropCount = (groups) => groups.reduce((n, g) => n + [...g.keeps.values()].filter((k) => !k).length, 0);
+
+async function renderClean(view, token) {
   const query = { library_id: state.library, sensitivity: state.sensitivity, keep: state.keep, exact_only: state.exactOnly };
-  const data = await api("groups", { ...query, offset, limit: 30 });
+  const first = await api("groups", { ...query, limit: 60 });
   if (token !== renderToken) return;
-
-  if (!offset) {
-    photos = [];
-    const option = (value, label, now) => el("option", { value, selected: String(now) === String(value) }, label);
-    const change = (key, parse = (v) => v) => (event) => {
-      state[key] = parse(event.target.value); overrides.clear(); render();
-    };
-    const exact = el("input", { type: "checkbox", onchange: () => {
-      state.exactOnly = exact.checked; overrides.clear(); render();
-    } });
-    exact.checked = state.exactOnly;
-    view.replaceChildren(
-      el("div", { class: "bar" },
-        el("label", {}, "비슷함 기준 ", el("select", { onchange: change("sensitivity") },
+  const c = clean = {
+    token, query, groups: [], days: new Map(), current: null, index: 0, busy: false,
+    total: first.total, removable: first.removable, bytes: first.removable_bytes,
+    waiting: [], finished: false,
+    summary: el("span"), list: el("div", { class: "list" }), detail: el("section", { class: "detail", tabindex: -1, "aria-label": "크게 비교" }),
+    undo: el("button", { onclick: guard(undo), title: "Z" }, "되돌리기"),
+  };
+  const option = (value, label, now) => el("option", { value, selected: String(now) === String(value) }, label);
+  const change = (key, read) => (event) => { state[key] = read(event.target); overrides.clear(); render(); };
+  const exact = el("input", { type: "checkbox", onchange: change("exactOnly", (t) => t.checked) });
+  exact.checked = state.exactOnly;
+  view.replaceChildren(
+    el("div", { class: "bar" }, c.summary, el("span", { class: "push" }), c.undo,
+      el("details", { class: "settings" }, el("summary", {}, "설정"), el("div", {},
+        el("label", {}, "비슷함 기준", el("select", { onchange: change("sensitivity", (t) => t.value) },
           option("strict", "엄격 (거의 같은 사진만)", state.sensitivity), option("normal", "보통", state.sensitivity),
           option("loose", "느슨 (많이 묶기)", state.sensitivity))),
-        el("label", {}, "묶음마다 남길 장수 ", el("select", { onchange: change("keep", Number) },
+        el("label", {}, "묶음마다 남길 장수", el("select", { onchange: change("keep", (t) => +t.value) },
           [1, 2, 3, 5].map((n) => option(n, `${n}장`, state.keep)))),
-        el("label", {}, exact, " 완전히 같은 파일만"),
-        el("button", { class: "quiet", onclick: guard(async () => {
+        el("label", { class: "check" }, exact, " 완전히 같은 파일만"),
+        el("button", { onclick: guard(async () => {
           await post(`libraries/${state.library}/reset-reviews`);
           await render();
         }) }, "검토한 묶음 다시 보기"),
-        data.total > 0 && el("button", { class: "primary push", onclick: guard(applyAll) }, "추천대로 모두 정리")),
-      el("p", {}, data.total
-        ? `묶음 ${number(data.total)}개에서 ${number(data.removable)}장, ${bytes(data.removable_bytes)}를 줄일 수 있습니다. 정리한 사진은 휴지통으로 옮겨집니다.`
-        : "정리할 비슷한 사진이 없습니다."));
-  }
-  view.querySelector(".more")?.remove();
-  for (const group of data.groups) view.append(groupCard(group));
-  photos.push(...data.groups.flatMap((g) => g.items));
-  const next = offset + data.groups.length;
-  if (next < data.total) {
-    view.append(el("button", { class: "more", onclick: guard(() => renderClean(view, renderToken, view.querySelectorAll(".group").length)) },
-      `더 보기 (${number(data.total - next)}개 남음)`));
-  }
+        el("p", { class: "muted" }, "단축키: ← → 사진, ↑ ↓ 묶음, Space 남김/버림, Enter 결정, Z 되돌리기"))),
+      c.total > 0 && el("button", { onclick: guard(applyAll) }, "추천대로 모두 정리")),
+    c.total ? el("div", { class: "clean" }, c.list, c.detail)
+      : el("p", { class: "empty" }, "정리할 비슷한 사진이 없습니다."));
+  paintSummary();
+  if (!c.total) return;
 
-  async function applyAll() {
-    if (!confirm("아직 화면에 불러오지 않은 묶음까지 포함해, 모든 묶음의 나머지 사진을 휴지통으로 옮깁니다. 계속할까요?")) return;
-    const pick = (value) => [...overrides].filter(([, keep]) => keep === value).map(([id]) => id);
-    report(await post("groups/resolve-all", { ...query, override_keep: pick(true), override_trash: pick(false) }), "휴지통으로 옮겼습니다");
-    overrides.clear();
-    await render();
-  }
+  const sentinel = el("div", { style: "height:1px" });
+  c.list.append(sentinel);
+  accept(first);
+  await loadGroups(false);
+  if (clean !== c || token !== renderToken) return;
+  focusGroup(c.groups[0]);
+  c.detail.focus();  // 방금 누른 버튼에 포커스가 남으면 Space, Enter가 그 버튼을 다시 누른다
+  const observer = new IntersectionObserver(guard(async () => {
+    while (clean === c && !c.finished && sentinel.getBoundingClientRect().top < innerHeight + 600) await loadGroups();
+    if (clean !== c || c.finished) observer.disconnect();
+  }), { root: c.list, rootMargin: "600px" });
+  observer.observe(sentinel);
 }
 
-function groupCard(group) {
-  const keeps = new Map(group.items.map((p) => [p.id, overrides.get(p.id) ?? p.keep]));
-  const apply = el("button", { class: "primary" });
-  const sync = () => {
-    const drop = [...keeps.values()].filter((k) => !k).length;
-    apply.textContent = drop ? `${drop}장 휴지통으로` : "모두 남기기";
-  };
-  const paints = [];
-  const cards = group.items.map((photo) => {
-    const toggle = el("button", { class: "toggle", onclick: () => {
-      keeps.set(photo.id, !keeps.get(photo.id));
-      overrides.set(photo.id, keeps.get(photo.id));
-      paint(); sync();
-    } });
-    const card = el("div", { class: "card" },
-      el("button", { class: "shot", "aria-label": `${fileName(photo)} 크게 보기`, onclick: () => openViewer(photo) }, image(photo)),
-      toggle,
-      el("div", { class: "meta" }, photo.path,
-        el("div", { class: "muted" }, [photo.taken_at.slice(11), photo.width && `${photo.width}×${photo.height}`, bytes(photo.size), badge(photo)].filter(Boolean).join(" · ")),
-        photo.reasons.length > 0 && el("div", {}, photo.reasons.join(", "))));
-    const paint = () => {
-      const keep = keeps.get(photo.id);
-      card.classList.toggle("keep", keep);
-      toggle.textContent = keep ? "남김" : "버림";
-      toggle.setAttribute("aria-pressed", String(keep));
-    };
-    paint();
-    paints.push(paint);
-    return card;
-  });
-  const node = el("article", { class: "group" });
-  const resolve = guard(async () => {
-    const ids = (value) => [...keeps].filter(([, keep]) => keep === value).map(([id]) => id);
-    if (!ids(true).length && !confirm("이 묶음의 사진을 한 장도 남기지 않습니다. 계속할까요?")) return;
-    node.querySelectorAll("button").forEach((b) => { b.disabled = true; });
+const openGroups = () => clean.groups.filter((g) => !g.done);
+
+function accept(page) {
+  const c = clean;
+  // 정리하는 동안 서버 목록이 당겨지므로 이미 받은 묶음은 거른다
+  const known = new Set([...c.groups, ...c.waiting].flatMap((g) => g.items.map((p) => p.id)));
+  const fresh = page.groups.filter((g) => !g.items.some((p) => known.has(p.id)));
+  c.waiting.push(...fresh);
+  c.finished = !page.groups.length || c.waiting.length + openGroups().length >= page.total;
+}
+/** 하루가 중간에 잘리면 '이 날' 버튼이 일부만 처리하므로, 다 받은 날짜만 목록에 올린다. */
+function loadGroups(fetchFirst = true) {
+  const c = clean;
+  c.loading ??= (async () => {
     try {
-      const result = await post("groups/resolve", { keep: ids(true), trash: ids(false) });
-      report(result, "휴지통으로 옮겼습니다");
-      for (const id of keeps.keys()) overrides.delete(id);
-      node.remove();
-      if (result.errors.length || !document.querySelector(".group")) await render();
-    } finally {
-      node.querySelectorAll("button").forEach((b) => { b.disabled = false; });
-    }
+      const splitDay = () => c.waiting.length > 0 && c.waiting[0].day === c.waiting.at(-1).day;
+      while (!c.finished && (fetchFirst || !c.waiting.length || splitDay())) {
+        fetchFirst = false;
+        const page = await api("groups", { ...c.query, offset: openGroups().length + c.waiting.length, limit: 60 });
+        if (clean !== c) return;
+        accept(page);
+      }
+      const last = c.waiting.at(-1)?.day;
+      const ready = c.finished ? c.waiting : c.waiting.filter((g) => g.day !== last);
+      c.waiting = c.finished ? [] : c.waiting.filter((g) => g.day === last);
+      ready.forEach(addGroup);
+    } finally { c.loading = null; }
+  })();
+  return c.loading;
+}
+
+function addGroup(group) {
+  const c = clean;
+  let day = c.days.get(group.day);
+  if (!day) {
+    const button = el("button", { onclick: guard(() => resolve(day.groups.filter((g) => !g.done))) });
+    day = { groups: [], button, node: el("section", { class: "day" },
+      el("div", { class: "day-head" }, el("h2", {}, longDay(group.day)), button)) };
+    c.days.set(group.day, day);
+    c.list.lastChild.before(day.node);
+  }
+  group.keeps = new Map(group.items.map((p) => [p.id, overrides.get(p.id) ?? p.keep]));
+  group.tiles = group.items.map((photo, index) => pickTile(group, index));
+  group.node = el("div", { class: "strip" }, group.tiles.map((t) => t.node));
+  day.groups.push(group);
+  day.node.append(group.node);
+  c.groups.push(group);
+  paintGroup(group);
+}
+
+/** 사진을 누르면 크게 보이고, 모서리의 표시를 누르면 남김/버림이 바뀐다. */
+function pickTile(group, index) {
+  const photo = group.items[index];
+  const mark = el("button", { class: "mark", "data-keys": true, onclick: () => setKeep(group, [photo.id], !group.keeps.get(photo.id)) });
+  const node = el("div", { class: "pick" },
+    el("button", { class: "shot", "data-keys": true, "aria-label": `${fileName(photo)} 크게 비교`, onclick: () => {
+      focusGroup(group, index);
+      if (matchMedia("(max-width: 900px)").matches) scrollTo({ top: 0 });
+    } }, image(photo)), mark);
+  return { node, paint(active) {
+    const keep = group.keeps.get(photo.id);
+    node.classList.toggle("keep", keep);
+    node.classList.toggle("active", active);
+    mark.textContent = keep ? "남김" : "버림";
+    mark.setAttribute("aria-label", `${fileName(photo)} ${keep ? "남김, 버림으로 바꾸기" : "버림, 남김으로 바꾸기"}`);
+  } };
+}
+
+function setKeep(group, ids, keep) {
+  for (const id of ids) { group.keeps.set(id, keep); overrides.set(id, keep); }
+  if (clean.current !== group) focusGroup(group, group.items.findIndex((p) => p.id === ids[0]));
+  else { paintGroup(group); paintDetail(); }
+}
+
+function paintGroup(group) {
+  const c = clean;
+  group.node.classList.toggle("current", c.current === group);
+  group.node.hidden = Boolean(group.done);
+  group.tiles.forEach((t, i) => t.paint(c.current === group && c.index === i));
+  const day = c.days.get(group.day);
+  const left = day.groups.filter((g) => !g.done);
+  day.node.hidden = !left.length;
+  const drop = dropCount(left);
+  day.button.textContent = drop ? `이 날 ${number(drop)}장 버리기` : "이 날 모두 남기기";
+}
+function paintSummary() {
+  const c = clean;
+  c.summary.textContent = c.total
+    ? `남은 묶음 ${number(c.total)}개. 추천대로 하면 ${number(c.removable)}장, ${bytes(c.bytes)}를 줄입니다.` : "";
+  c.undo.disabled = !undoStack.length;
+}
+
+function focusGroup(group, index = 0) {
+  const c = clean, before = c.current;
+  c.current = group;
+  c.index = index;
+  photos = group.items;
+  if (before && before !== group) paintGroup(before);
+  paintGroup(group);
+  group.node.scrollIntoView({ block: "nearest" });
+  paintDetail();
+}
+
+function paintDetail() {
+  const c = clean, group = c.current, photo = group.items[c.index];
+  const ids = group.items.map((p) => p.id);
+  const drop = dropCount([group]), keep = ids.length - drop;
+  const kept = group.keeps.get(photo.id);
+  // 같은 사진이면 다시 불러오지 않아 깜빡이지 않는다
+  if (c.shown !== photo.id || !c.stage) {
+    c.shown = photo.id;
+    c.stage = el("div", { class: "stage", style: `background-image:url("/api/photos/${photo.id}/thumb?v=${photo.version}")` });
+    const src = `/api/photos/${photo.id}/full?v=${photo.version}`;
+    c.stage.append(photo.kind === "video" ? el("video", { src, controls: true }) : el("img", { src, alt: fileName(photo) }));
+    c.stage.firstChild.addEventListener("error", (e) => e.target.remove());
+  }
+  c.stage.classList.toggle("keep", kept);
+  const strip = group.items.map((p, i) => {
+    const t = pickTile(group, i);
+    t.paint(i === c.index);
+    return t.node;
   });
-  apply.addEventListener("click", resolve);
-  sync();
-  node.append(el("div", { class: "group-head" },
-    el("h2", {}, longDay(group.day)), el("span", { class: "muted" }, `${group.exact ? "같은 파일" : "비슷한 사진"} ${group.items.length}장`),
-    el("div", { class: "push" },
-      el("button", { class: "danger", onclick: () => {
-        for (const id of keeps.keys()) { keeps.set(id, false); overrides.set(id, false); }
-        paints.forEach((paint) => paint());
-        sync();
-      } }, "전부 버림 선택"),
-      el("button", { onclick: (event) => { for (const id of keeps.keys()) keeps.set(id, true); resolve(event); } }, "모두 남기기"), apply)),
-    el("div", { class: "cards" }, cards));
-  return node;
+  c.detail.replaceChildren(
+    el("div", { class: "detail-head" },
+      el("strong", {}, `${group.exact ? "같은 파일" : "비슷한 사진"} ${ids.length}장 중 ${c.index + 1}번째`),
+      photo.reasons.length > 0 && el("span", {}, photo.reasons.join(", ")),
+      el("button", { class: `keep-toggle ${kept ? "keep" : ""}`, "aria-pressed": String(kept),
+        onclick: () => setKeep(group, [photo.id], !kept) }, kept ? "남김" : "버림")),
+    c.stage,
+    el("div", { class: "muted caption" }, [photo.path, photo.taken_at.slice(11), photo.width && `${photo.width}×${photo.height}`, bytes(photo.size), badge(photo)].filter(Boolean).join(" · ")),
+    el("div", { class: "strip" }, strip),
+    el("div", { class: "actions" },
+      el("button", { class: "danger", onclick: () => setKeep(group, ids, false) }, "전부 버림"),
+      el("button", { onclick: () => setKeep(group, ids, true) }, "전부 남김"),
+      el("button", { class: "push", onclick: guard(() => step(1)) }, "건너뛰기"),
+      el("button", { class: "primary", onclick: guard(() => resolve([group])) },
+        !drop ? `${keep}장 모두 남기고 다음` : !keep ? `${drop}장 모두 버리고 다음` : `${keep}장 남기고 ${drop}장 버리기`)));
+}
+
+/** 다음(1)이나 이전(-1) 묶음으로. 끝까지 갔으면 건너뛴 첫 묶음으로 돌아온다. */
+async function step(direction) {
+  const c = clean;
+  const at = c.groups.indexOf(c.current);
+  const seek = () => direction > 0
+    ? c.groups.slice(at + 1).find((g) => !g.done) : c.groups.slice(0, at).findLast((g) => !g.done);
+  while (direction > 0 && !seek() && !c.finished) {
+    await loadGroups();
+    if (clean !== c) return;
+  }
+  const next = seek() ?? (direction > 0 || c.current.done ? openGroups()[0] : null);
+  if (next) focusGroup(next);
+  else if (c.current.done) await render();
+}
+
+const tally = (groups, sign) => {
+  const drops = groups.flatMap((g) => g.items.filter((p) => !p.keep));
+  clean.total += sign * groups.length;
+  clean.removable += sign * drops.length;
+  clean.bytes += sign * drops.reduce((sum, p) => sum + p.size, 0);
+};
+
+async function resolve(groups) {
+  const c = clean;
+  if (c.busy || !groups.length) return;
+  const empty = groups.filter((g) => ![...g.keeps.values()].includes(true)).length;
+  if (empty && !confirm(groups.length > 1
+    ? `한 장도 남지 않는 묶음이 ${empty}개 있습니다. 계속할까요?` : "이 묶음의 사진을 한 장도 남기지 않습니다. 계속할까요?")) return;
+  c.busy = true;
+  try {
+    const pick = (value) => groups.flatMap((g) => [...g.keeps].filter(([, k]) => k === value).map(([id]) => id));
+    const result = await post("groups/resolve", { keep: pick(true), trash: pick(false) });
+    undoStack.push({ token: c.token, groups, restore: result.done, unkeep: result.newly_kept });
+    for (const id of groups.flatMap((g) => [...g.keeps.keys()])) overrides.delete(id);
+    if (clean !== c || c.token !== renderToken) return;
+    if (result.errors.length) { report(result, "휴지통으로 옮겼습니다"); return await render(); }
+    for (const g of groups) { g.done = true; paintGroup(g); }
+    tally(groups, -1);
+    paintSummary();
+    if (c.current.done) await step(1);
+    c.detail.focus();
+  } finally { c.busy = false; }
+}
+
+async function undo() {
+  const c = clean;
+  if (c.busy || !undoStack.length) return;
+  c.busy = true;
+  try {
+    const last = undoStack.pop();
+    const result = await post("groups/undo", { restore: last.restore, unkeep: last.unkeep });
+    toast(result.errors.length ? `${result.errors.length}장은 되돌리지 못했습니다: ${result.errors[0].message}` : "되돌렸습니다");
+    if (clean !== c || c.token !== renderToken) return;
+    if (last.token !== c.token || !last.groups || result.errors.length) return await render();
+    for (const g of last.groups) {
+      g.done = false;
+      for (const [id, keep] of g.keeps) overrides.set(id, keep);
+      paintGroup(g);
+    }
+    tally(last.groups, 1);
+    paintSummary();
+    focusGroup(last.groups[0]);
+    c.detail.focus();
+  } finally { c.busy = false; }
+}
+
+async function applyAll() {
+  const c = clean;
+  if (c.busy || !confirm("아직 화면에 불러오지 않은 묶음까지 포함해, 모든 묶음의 나머지 사진을 휴지통으로 옮깁니다. 계속할까요?")) return;
+  c.busy = true;
+  try {
+    const pick = (value) => [...overrides].filter(([, keep]) => keep === value).map(([id]) => id);
+    const result = await post("groups/resolve-all", { ...c.query, override_keep: pick(true), override_trash: pick(false) });
+    undoStack.push({ restore: result.done, unkeep: result.newly_kept });
+    report(result, "휴지통으로 옮겼습니다");
+    overrides.clear();
+    await render();
+  } finally { c.busy = false; }
+}
+
+document.addEventListener("keydown", guardKeys);
+function guardKeys(event) {
+  if (state.tab !== "clean" || !clean?.current || event.altKey || document.querySelector("dialog[open]")) return;
+  const control = event.target.closest?.("button, input, select, summary, video");
+  if (control?.matches("input, select, video")) return;
+  if (control && !control.hasAttribute("data-keys") && [" ", "Enter"].includes(event.key)) return;
+  const mod = event.ctrlKey || event.metaKey;
+  const { current: group, index } = clean;
+  const move = (by) => group.items[index + by] && focusGroup(group, index + by);
+  const actions = {
+    ArrowLeft: () => move(-1), ArrowRight: () => move(1),
+    ArrowUp: () => step(-1), ArrowDown: () => step(1),
+    " ": () => setKeep(group, [group.items[index].id], !group.keeps.get(group.items[index].id)),
+    Enter: () => !event.repeat && resolve([group]),
+    z: () => !event.repeat && undo(),
+  };
+  const key = event.key === "ㅋ" || event.code === "KeyZ" ? "z" : event.key;
+  if (!actions[key] || (mod && key !== "z") || clean.busy) return;
+  event.preventDefault();
+  guard(async () => actions[key]())();
 }
 
 // ---------------------------------------------------------------- 휴지통
@@ -452,6 +638,7 @@ function switchLibrary(id) {
   Object.assign(state, { library: id, tag: null, bucket: null });
   selected.clear();
   overrides.clear();
+  undoStack.length = 0;
 }
 async function loadLibraries() {
   state.libraries = await api("libraries");
@@ -505,6 +692,8 @@ for (const button of document.querySelectorAll("#tabs button")) {
 async function render() {
   const token = ++renderToken;
   const view = $("#view");
+  clean = null;
+  document.body.classList.toggle("fit", state.tab === "clean");
   for (const button of document.querySelectorAll("#tabs button")) {
     button.toggleAttribute("aria-current", button.dataset.tab === state.tab);
   }
