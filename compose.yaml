@@ -1,0 +1,13 @@
+services:
+  cleaning-photos:
+    build: .
+    restart: unless-stopped
+    ports: ["8420:8420"]
+    # 사진 폴더에 쓰기 권한이 있는 DSM 사용자. SSH에서 `id 사용자명`으로 확인
+    user: "${PUID:-1026}:${PGID:-100}"
+    environment:
+      TZ: Asia/Seoul
+      CLEANING_PHOTOS_PASSWORD: ${CLEANING_PHOTOS_PASSWORD:?.env에 비밀번호를 설정하세요}
+    volumes:
+      - ./data:/data
+      - ${PHOTOS_DIR:-/volume1/photo}:/photos

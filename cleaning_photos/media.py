@@ -1,0 +1,265 @@
+"""파일 하나를 읽어 촬영 시각·해시·화질 지표를 뽑는다."""
+
+import hashlib
+import json
+import re
+import shutil
+import subprocess
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path, PurePosixPath
+
+import numpy as np
+from PIL import ExifTags, Image, ImageOps
+from pillow_heif import register_heif_opener
+
+register_heif_opener()
+Image.MAX_IMAGE_PIXELS = 500_000_000  # 2억 화소 폰 사진까지 허용
+
+# 앞에 있을수록 같은 이름의 파일들 중 대표(짝 파일이 붙는 쪽)가 된다
+PHOTO_EXTS = (".heic", ".heif", ".jpg", ".jpeg", ".png", ".webp", ".avif",
+              ".gif", ".bmp", ".tif", ".tiff")
+RAW_EXTS = (".dng", ".cr2", ".cr3", ".nef", ".arw", ".raf", ".orf", ".rw2")
+VIDEO_EXTS = (".mov", ".mp4", ".m4v", ".3gp", ".avi", ".mkv", ".webm")
+SIDECAR_EXTS = (".aae", ".xmp")
+
+THUMB_SIZE = 480
+ANALYSIS_SIZE = 512
+
+
+@dataclass
+class Analysis:
+    taken_at: datetime
+    date_source: str
+    width: int | None = None
+    height: int | None = None
+    camera: str | None = None
+    phash: bytes | None = None
+    colors: bytes | None = None
+    sharpness: float | None = None
+    exposure: float | None = None
+    is_screenshot: bool = False
+    error: str | None = None
+    tags: list[str] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------- 촬영 시각
+
+_DATE = r"(?P<y>(?:19|20)\d\d)[-_.]?(?P<m>[01]\d)[-_.]?(?P<d>[0-3]\d)"
+_TIME = r"(?P<H>[0-2]\d)[-_.:]?(?P<M>[0-5]\d)[-_.:]?(?P<S>[0-5]\d)"
+# IMG_20240102_030405, 20240102_030405, Screenshot_20240102-030405, KakaoTalk_20240102_030405123
+_DATETIME_RE = re.compile(rf"(?<!\d){_DATE}[-_ T.]{{0,3}}{_TIME}(?:\d{{3}})?(?!\d)")
+# IMG-20240102-WA0001
+_DATE_RE = re.compile(rf"(?<!\d){_DATE}(?!\d)")
+_EPOCH_MS_RE = re.compile(r"(?<!\d)(1\d{12})(?!\d)")
+
+
+def _plausible(dt: datetime) -> bool:
+    return 1990 <= dt.year and dt <= datetime.now() + timedelta(days=2)
+
+
+def _utc_to_local(dt: datetime) -> datetime:
+    return dt.astimezone().replace(tzinfo=None, microsecond=0)
+
+
+def date_from_filename(name: str) -> datetime | None:
+    for regex in (_DATETIME_RE, _DATE_RE):
+        for match in regex.finditer(name):
+            parts = match.groupdict()
+            try:
+                dt = datetime(int(parts["y"]), int(parts["m"]), int(parts["d"]),
+                              int(parts.get("H") or 0), int(parts.get("M") or 0),
+                              int(parts.get("S") or 0))
+            except ValueError:
+                continue
+            if regex is _DATETIME_RE and name.startswith("PXL_"):
+                dt = _utc_to_local(dt.replace(tzinfo=timezone.utc))  # 픽셀은 파일명이 UTC
+            if _plausible(dt):
+                return dt
+    if match := _EPOCH_MS_RE.search(name):
+        dt = _utc_to_local(datetime.fromtimestamp(int(match[1]) / 1000, timezone.utc))
+        if _plausible(dt):
+            return dt
+    return None
+
+
+def _exif_date(exif: Image.Exif, details: dict) -> datetime | None:
+    for raw in (details.get(ExifTags.Base.DateTimeOriginal),
+                details.get(ExifTags.Base.DateTimeDigitized),
+                exif.get(ExifTags.Base.DateTime)):
+        try:
+            dt = datetime.strptime(str(raw).strip("\0 ")[:19], "%Y:%m:%d %H:%M:%S")
+        except ValueError:
+            continue
+        if _plausible(dt):
+            return dt
+    return None
+
+
+def _fallback_date(name: str, mtime_ns: int) -> tuple[datetime, str]:
+    if dt := date_from_filename(name):
+        return dt, "filename"
+    return datetime.fromtimestamp(mtime_ns / 1e9).replace(microsecond=0), "mtime"
+
+
+# ---------------------------------------------------------------- 자동 태그
+
+_GENERIC_FOLDER = re.compile(
+    r"^(dcim|camera( roll)?|photos?( library)?|pictures?|images?|mobilebackup|"
+    r"사진|카메라|앨범|albums?|downloads?|다운로드|screenshots?|스크린샷|"
+    r"kakaotalk.*|카카오톡.*|\d{3}(apple|andro|media).*|"
+    r"iphone.*|ipad.*|galaxy.*|sm-.*|pixel.*|[\d\s._년월일주-]+|.)$",
+    re.IGNORECASE,
+)
+_SCREENSHOT = re.compile(r"screen[ _-]?shot|screen_?capture|스크린샷|화면 ?캡처", re.IGNORECASE)
+_KAKAO = re.compile(r"kakaotalk|카카오톡", re.IGNORECASE)
+
+
+def path_tags(rel_path: str) -> list[str]:
+    path = PurePosixPath(rel_path)
+    tags = []
+    if _KAKAO.search(rel_path):
+        tags.append("카카오톡")
+    # 사용자가 이름 붙인 폴더("제주 여행")는 그대로 주제가 된다
+    if path.parent.name and not _GENERIC_FOLDER.match(path.parent.name):
+        tags.append(path.parent.name)
+    return tags
+
+
+# ---------------------------------------------------------------- 분석
+
+def _dhash(gray: Image.Image) -> bytes | None:
+    horizontal = np.asarray(gray.resize((9, 8), Image.Resampling.LANCZOS), dtype=np.int16)
+    vertical = np.asarray(gray.resize((8, 9), Image.Resampling.LANCZOS), dtype=np.int16)
+    if horizontal.std() < 4:
+        return None  # 거의 단색이면 해시가 노이즈라 엉뚱한 사진끼리 묶인다
+    bits = np.concatenate([(np.diff(horizontal, axis=1) > 0).ravel(),
+                           (np.diff(vertical, axis=0) > 0).ravel()])
+    return np.packbits(bits).tobytes()
+
+
+def _sharpness(gray: np.ndarray) -> float:
+    """라플라시안 분산. 아웃포커스 배경에 끌려가지 않도록 4x4 구역 중 선명한 쪽만 본다."""
+    if min(gray.shape) < 16:
+        return 0.0
+    lap = (gray[:-2, 1:-1] + gray[2:, 1:-1] + gray[1:-1, :-2] + gray[1:-1, 2:]
+           - 4 * gray[1:-1, 1:-1])
+    tiles = [t.var() for row in np.array_split(lap, 4) for t in np.array_split(row, 4, axis=1)]
+    return float(np.mean(sorted(tiles)[-6:]))
+
+
+def _exposure(gray: np.ndarray) -> float:
+    """1에 가까울수록 날아가거나 뭉개진 영역이 적다."""
+    return float(1 - np.mean((gray <= 4) | (gray >= 251)))
+
+
+def _to_rgb(im: Image.Image) -> Image.Image:
+    if im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info:
+        rgba = im.convert("RGBA")
+        base = Image.new("RGBA", rgba.size, "white")
+        return Image.alpha_composite(base, rgba).convert("RGB")
+    return im.convert("RGB")
+
+
+def save_atomic(im: Image.Image, target: Path, quality: int = 82) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(".tmp")
+    im.save(tmp, "JPEG", quality=quality)
+    tmp.replace(target)
+
+
+def render_jpeg(source: Path, target: Path, size: int) -> None:
+    """브라우저가 못 여는 형식(HEIC, TIFF)의 크게 보기용."""
+    with Image.open(source) as im:
+        im.thumbnail((size, size))
+        save_atomic(_to_rgb(ImageOps.exif_transpose(im)), target, 88)
+
+
+def analyze_photo(path: Path, rel_path: str, mtime_ns: int, thumb: Path) -> Analysis:
+    taken_at, source = _fallback_date(path.name, mtime_ns)
+    result = Analysis(taken_at, source, tags=path_tags(rel_path))
+    if path.suffix.lower() in RAW_EXTS:
+        result.error = "RAW 단독 파일은 미리보기와 유사도 비교를 지원하지 않습니다"
+        return result
+    try:
+        with Image.open(path) as im:
+            width, height = im.size
+            exif = im.getexif()
+            details = exif.get_ifd(ExifTags.IFD.Exif)
+            if exif.get(ExifTags.Base.Orientation, 1) in (5, 6, 7, 8):
+                width, height = height, width
+            result.width, result.height = width, height
+            if dt := _exif_date(exif, details):
+                result.taken_at, result.date_source = dt, "exif"
+            result.camera = str(exif.get(ExifTags.Base.Model) or "").strip("\0 ") or None
+            lens = str(details.get(ExifTags.Base.LensModel) or "").lower()
+            comment = details.get(ExifTags.Base.UserComment) or b""
+            if isinstance(comment, str):
+                comment = comment.encode("utf-8", "ignore")
+
+            im.thumbnail((ANALYSIS_SIZE, ANALYSIS_SIZE))
+            small = _to_rgb(ImageOps.exif_transpose(im))
+    except Exception as exc:  # 손상 파일 하나가 전체 스캔을 멈추면 안 된다
+        result.error = f"이미지를 열 수 없음: {exc}"[:300]
+        return result
+
+    gray = small.convert("L")
+    pixels = np.asarray(gray, dtype=np.float32)
+    result.phash = _dhash(gray)
+    result.colors = np.asarray(small.resize((4, 4), Image.Resampling.BOX)).tobytes()
+    result.sharpness = _sharpness(pixels)
+    result.exposure = _exposure(pixels)
+
+    result.is_screenshot = bool(_SCREENSHOT.search(rel_path)) or b"Screenshot" in comment
+    if result.is_screenshot:
+        result.tags.append("스크린샷")
+    elif "front" in lens:
+        result.tags.append("셀카")
+    elif result.camera and max(width, height) >= 2.4 * min(width, height):
+        result.tags.append("파노라마")
+
+    small.thumbnail((THUMB_SIZE, THUMB_SIZE))
+    save_atomic(small, thumb)
+    return result
+
+
+def analyze_video(path: Path, rel_path: str, mtime_ns: int, thumb: Path) -> Analysis:
+    taken_at, source = _fallback_date(path.name, mtime_ns)
+    result = Analysis(taken_at, source, tags=[*path_tags(rel_path), "동영상"])
+    if ffprobe := shutil.which("ffprobe"):
+        try:
+            out = subprocess.run(
+                [ffprobe, "-v", "error", "-select_streams", "v:0", "-of", "json",
+                 "-show_entries", "stream=width,height:format_tags", str(path)],
+                capture_output=True, timeout=30, check=True).stdout
+            info = json.loads(out)
+            stream = (info.get("streams") or [{}])[0]
+            result.width, result.height = stream.get("width"), stream.get("height")
+            tags = info.get("format", {}).get("tags", {})
+            # 애플 태그는 촬영지 현지 시각 + 오프셋, creation_time은 UTC
+            if raw := tags.get("com.apple.quicktime.creationdate"):
+                dt = datetime.fromisoformat(raw).replace(tzinfo=None, microsecond=0)
+            elif raw := tags.get("creation_time"):
+                dt = _utc_to_local(datetime.fromisoformat(raw))
+            else:
+                dt = None
+            if dt and _plausible(dt):
+                result.taken_at, result.date_source = dt, "video"
+        except (subprocess.SubprocessError, OSError, ValueError):
+            pass
+    if ffmpeg := shutil.which("ffmpeg"):
+        thumb.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            subprocess.run(
+                [ffmpeg, "-v", "error", "-y", "-i", str(path), "-frames:v", "1", "-vf",
+                 f"scale={THUMB_SIZE}:{THUMB_SIZE}:force_original_aspect_ratio=decrease",
+                 str(thumb)],
+                capture_output=True, timeout=60, check=True)
+        except (subprocess.SubprocessError, OSError):
+            pass
+    return result
+
+
+def sha256_file(path: Path) -> str:
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()

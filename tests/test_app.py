@@ -1,0 +1,250 @@
+import io
+import os
+import time
+from datetime import datetime
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image, ImageFilter
+
+from cleaning_photos.app import create_app
+from cleaning_photos.media import date_from_filename, path_tags
+
+
+def scene(seed, size=(1200, 900)):
+    """저주파 구조와 질감이 있는, 시드마다 다른 가짜 풍경."""
+    rng = np.random.default_rng(seed)
+    base = Image.fromarray(rng.integers(0, 256, (6, 8, 3), dtype=np.uint8)).resize(size, Image.Resampling.BICUBIC)
+    noise = Image.fromarray(rng.integers(0, 256, (225, 300, 3), dtype=np.uint8)).resize(size)
+    return Image.blend(base, noise, 0.15)
+
+
+def save(path, im, when=None, **options):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if when:
+        exif = Image.Exif()
+        exif[0x0110] = "iPhone 15"
+        exif.get_ifd(0x8769)[0x9003] = when
+        options["exif"] = exif
+    im.save(path, **options)
+    return path
+
+
+class Client:
+    def __init__(self, root, data, **kwargs):
+        self.root = root
+        self.http = TestClient(create_app(data, **kwargs), base_url="http://localhost",
+                               headers={"X-App": "1"})
+        self.lib = self.post("libraries", path=str(root))["id"]
+
+    def get(self, path, **params):
+        r = self.http.get(f"/api/{path}", params=params)
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    def post(self, path, /, **body):
+        r = self.http.post(f"/api/{path}", json=body)
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    def scan(self):
+        self.post(f"libraries/{self.lib}/scan")
+        for _ in range(600):
+            status = self.get("scan")
+            if not status["running"]:
+                return status
+            time.sleep(0.02)
+        raise AssertionError("scan timeout")
+
+    def photos(self, **params):
+        return {p["path"]: p for p in self.get("photos", library_id=self.lib, **params)}
+
+    def groups(self, **params):
+        return self.get("groups", library_id=self.lib, **params)
+
+
+@pytest.fixture
+def root(tmp_path):
+    folder = tmp_path / "photos"
+    folder.mkdir()
+    return folder
+
+
+@pytest.fixture
+def app(root, tmp_path):
+    return Client(root, tmp_path / "data")
+
+
+def burst(root):
+    im = scene(1)
+    save(root / "a_sharp.jpg", im, "2024:05:01 10:00:00", quality=92)
+    save(root / "b_blur.jpg", im.filter(ImageFilter.GaussianBlur(6)), "2024:05:01 10:00:02", quality=92)
+    save(root / "c_other.jpg", scene(2), "2024:05:01 10:00:04", quality=92)
+
+
+@pytest.mark.parametrize("name, expected", [
+    ("IMG_20240102_030405.jpg", datetime(2024, 1, 2, 3, 4, 5)),
+    ("20240102_030405.jpg", datetime(2024, 1, 2, 3, 4, 5)),
+    ("Screenshot_20240102-030405_Chrome.png", datetime(2024, 1, 2, 3, 4, 5)),
+    ("KakaoTalk_20240102_030405123.jpg", datetime(2024, 1, 2, 3, 4, 5)),
+    ("IMG-20240102-WA0001.jpg", datetime(2024, 1, 2)),
+    ("IMG_1234.HEIC", None),
+    ("IMG_20249902.jpg", None),
+])
+def test_filename_dates(name, expected):
+    assert date_from_filename(name) == expected
+
+
+def test_path_tags():
+    assert path_tags("2024/제주 여행/IMG_1.jpg") == ["제주 여행"]
+    for generic in ("DCIM/100APPLE/a.jpg", "2024/05/a.jpg", "Camera/a.jpg", "a.jpg"):
+        assert path_tags(generic) == []
+
+
+def test_recommends_sharp_photo_and_trash_roundtrip(app, root):
+    burst(root)
+    app.scan()
+    data = app.groups()
+    assert data["total"] == 1
+    items = data["groups"][0]["items"]
+    assert [(i["path"], i["keep"]) for i in items] == [("a_sharp.jpg", True), ("b_blur.jpg", False)]
+    assert "덜 선명함" in items[1]["reasons"]
+
+    result = app.post("groups/resolve", keep=[items[0]["id"]], trash=[items[1]["id"]])
+    assert result["errors"] == []
+    assert not (root / "b_blur.jpg").exists()
+    app.scan()  # 휴지통 폴더는 다시 색인되지 않는다
+    assert set(app.photos()) == {"a_sharp.jpg", "c_other.jpg"}
+    assert app.groups()["total"] == 0
+
+    trashed = app.get("trash", library_id=app.lib)
+    app.post("trash/restore", ids=[trashed[0]["id"]])
+    assert (root / "b_blur.jpg").exists()
+    assert app.groups()["total"] == 0  # 남기기로 한 사진들은 다시 묻지 않는다
+    app.post(f"libraries/{app.lib}/reset-reviews")
+    assert app.groups()["total"] == 1
+
+
+def test_similar_photos_on_different_days_stay_separate(app, root):
+    save(root / "a.jpg", scene(1), "2024:05:01 10:00:00", quality=90)
+    save(root / "b.jpg", scene(1), "2024:05:02 10:00:00", quality=70)
+    app.scan()
+    assert app.groups()["total"] == 0
+
+
+def test_exact_duplicates_across_days_and_apply_all(app, root):
+    burst(root)
+    copy = root / "backup" / "a_sharp (1).jpg"
+    copy.parent.mkdir()
+    copy.write_bytes((root / "a_sharp.jpg").read_bytes())
+    app.scan()
+    exact = app.groups(exact_only=True)
+    assert exact["total"] == 1 and exact["groups"][0]["exact"]
+    app.post("groups/resolve-all", library_id=app.lib, exact_only=True)
+    assert not copy.exists() and (root / "a_sharp.jpg").exists()
+    assert app.groups()["total"] == 1  # 유사 사진 검토는 그대로 남는다
+
+
+def test_apply_all_respects_user_overrides(app, root):
+    burst(root)
+    app.scan()
+    ids = {p: d["id"] for p, d in app.photos().items()}
+    app.post("groups/resolve-all", library_id=app.lib,
+             override_keep=[ids["b_blur.jpg"]], override_trash=[ids["a_sharp.jpg"]])
+    assert (root / "b_blur.jpg").exists() and not (root / "a_sharp.jpg").exists()
+
+
+def test_live_photo_moves_as_one_but_real_video_does_not(app, root):
+    photo = save(root / "IMG_1.HEIC", scene(1), "2024:05:01 10:00:00", format="HEIF")
+    (root / "IMG_1.MOV").write_bytes(b"live")
+    (root / "IMG_1.AAE").write_bytes(b"edit")
+    other = save(root / "IMG_2.JPG", scene(2), "2024:05:01 11:00:00")
+    (root / "IMG_2.MOV").write_bytes(b"another device's video")
+    now = photo.stat().st_mtime
+    os.utime(root / "IMG_1.MOV", (now, now))
+    os.utime(root / "IMG_2.MOV", (now - 86400, now - 86400))
+    os.utime(other, (now, now))
+    app.scan()
+    photos = app.photos()
+    assert set(photos) == {"IMG_1.HEIC", "IMG_2.JPG", "IMG_2.MOV"}
+    assert photos["IMG_1.HEIC"]["date_source"] == "exif"
+    assert "라이브 포토" in photos["IMG_1.HEIC"]["tags"]
+    full = app.http.get(f"/api/photos/{photos['IMG_1.HEIC']['id']}/full")
+    assert Image.open(io.BytesIO(full.content)).format == "JPEG"
+
+    app.post("trash", ids=[photos["IMG_1.HEIC"]["id"], photos["IMG_2.JPG"]["id"]])
+    assert sorted(p.name for p in root.glob("*.*") if p.is_file()) == ["IMG_2.MOV"]
+    app.post("trash/restore", ids=[photos["IMG_1.HEIC"]["id"]])
+    assert (root / "IMG_1.MOV").read_bytes() == b"live" and (root / "IMG_1.AAE").exists()
+
+
+def test_skips_synology_folders_and_survives_corrupt_files(app, root):
+    save(root / "ok.jpg", scene(1), "2024:05:01 10:00:00")
+    save(root / "@eaDir" / "ok.jpg" / "SYNOPHOTO_THUMB_XL.jpg", scene(1))
+    save(root / "#recycle" / "old.jpg", scene(1))
+    (root / "broken.jpg").write_bytes(b"not an image")
+    status = app.scan()
+    assert status["error"] is None and status["summary"]["errors"] == 1
+    assert set(app.photos()) == {"ok.jpg", "broken.jpg"}
+
+
+def test_disconnected_drive_keeps_index(app, root):
+    burst(root)
+    app.scan()
+    root.rename(root.with_name("away"))
+    assert app.scan()["error"]
+    root.mkdir()  # 마운트 지점만 남은 경우
+    assert app.scan()["error"]
+    assert len(app.photos()) == 3
+
+
+def test_moved_file_keeps_manual_tags_and_periods(app, root):
+    burst(root)
+    save(root / "june.jpg", scene(3), "2024:06:12 09:00:00")
+    app.scan()
+    pid = app.photos()["june.jpg"]["id"]
+    app.post("tags/add", ids=[pid], name="가족")
+    (root / "moved").mkdir()
+    (root / "june.jpg").rename(root / "moved" / "june.jpg")
+    app.scan()
+    photo = app.photos(tag="가족")["moved/june.jpg"]
+    assert photo["id"] == pid
+
+    def buckets(period, **kw):
+        return [(b["bucket"], b["count"]) for b in app.get("periods", library_id=app.lib, period=period, **kw)]
+    assert buckets("month") == [("2024-06", 1), ("2024-05", 3)]
+    assert buckets("week", tag="가족") == [("2024-06-10", 1)]
+    assert buckets("day")[1] == ("2024-05-01", 3)
+
+
+def test_changed_file_is_not_trashed(app, root):
+    burst(root)
+    app.scan()
+    pid = app.photos()["a_sharp.jpg"]["id"]
+    save(root / "a_sharp.jpg", scene(9))
+    assert app.post("trash", ids=[pid])["errors"]
+    assert (root / "a_sharp.jpg").exists()
+
+
+def test_restore_never_overwrites(app, root):
+    burst(root)
+    app.scan()
+    pid = app.photos()["a_sharp.jpg"]["id"]
+    app.post("trash", ids=[pid])
+    (root / "a_sharp.jpg").write_bytes(b"new file")
+    app.scan()
+    assert app.post("trash/restore", ids=[pid])["errors"]
+    assert (root / "a_sharp.jpg").read_bytes() == b"new file"
+    app.post("trash/purge", ids=[pid])
+    assert app.get("trash", library_id=app.lib) == []
+
+
+def test_request_guards(app, root, tmp_path):
+    assert app.http.post("/api/trash", json={"ids": []}, headers={"X-App": ""}).status_code == 403
+    assert app.http.get("/api/libraries", headers={"Host": "evil.example"}).status_code == 403
+    locked = TestClient(create_app(tmp_path / "d2", password="비밀"), base_url="http://nas.local")
+    assert locked.get("/").status_code == 401
+    import base64
+    token = base64.b64encode("photos:비밀".encode()).decode()
+    assert locked.get("/", headers={"Authorization": f"Basic {token}"}).status_code == 200
