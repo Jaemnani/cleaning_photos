@@ -302,6 +302,7 @@ function groupCard(group) {
     const drop = [...keeps.values()].filter((k) => !k).length;
     apply.textContent = drop ? `${drop}장 휴지통으로` : "모두 남기기";
   };
+  const paints = [];
   const cards = group.items.map((photo) => {
     const toggle = el("button", { class: "toggle", onclick: () => {
       keeps.set(photo.id, !keeps.get(photo.id));
@@ -321,6 +322,7 @@ function groupCard(group) {
       toggle.setAttribute("aria-pressed", String(keep));
     };
     paint();
+    paints.push(paint);
     return card;
   });
   const node = el("article", { class: "group" });
@@ -343,6 +345,11 @@ function groupCard(group) {
   node.append(el("div", { class: "group-head" },
     el("h2", {}, longDay(group.day)), el("span", { class: "muted" }, `${group.exact ? "같은 파일" : "비슷한 사진"} ${group.items.length}장`),
     el("div", { class: "push" },
+      el("button", { class: "danger", onclick: () => {
+        for (const id of keeps.keys()) { keeps.set(id, false); overrides.set(id, false); }
+        paints.forEach((paint) => paint());
+        sync();
+      } }, "전부 버림 선택"),
       el("button", { onclick: (event) => { for (const id of keeps.keys()) keeps.set(id, true); resolve(event); } }, "모두 남기기"), apply)),
     el("div", { class: "cards" }, cards));
   return node;
