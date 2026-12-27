@@ -1,10 +1,12 @@
 """파일 하나를 읽어 촬영 시각·해시·화질 지표를 뽑는다."""
 
 import hashlib
+import io
 import json
 import re
 import shutil
 import subprocess
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
@@ -25,6 +27,8 @@ SIDECAR_EXTS = (".aae", ".xmp")
 
 THUMB_SIZE = 480
 ANALYSIS_SIZE = 512
+MAX_IN_MEMORY = 100 * 1024 * 1024
+UNREADABLE = "이미지를 열 수 없음"
 
 
 @dataclass
@@ -40,6 +44,7 @@ class Analysis:
     exposure: float | None = None
     is_screenshot: bool = False
     error: str | None = None
+    sha256: str | None = None
     tags: list[str] = field(default_factory=list)
 
 
@@ -175,14 +180,44 @@ def render_jpeg(source: Path, target: Path, size: int) -> None:
         save_atomic(_to_rgb(ImageOps.exif_transpose(im)), target, 88)
 
 
-def analyze_photo(path: Path, rel_path: str, mtime_ns: int, thumb: Path) -> Analysis:
+def synology_preview(path: Path, mtime_ns: int) -> Path | None:
+    """Synology Photos가 만들어 둔 1280px 미리보기. 원본을 통째로 읽고 푸는 것보다 훨씬 가볍다."""
+    preview = path.parent / "@eaDir" / path.name / "SYNOPHOTO_THUMB_XL.jpg"
+    try:
+        # 사진을 고친 뒤에 다시 만들지 않은 미리보기는 쓰지 않는다
+        return preview if preview.stat().st_mtime_ns >= mtime_ns else None
+    except OSError:
+        return None
+
+
+def _open_preview(preview: Path, width: int, height: int) -> Image.Image | None:
+    """원본과 방향이 다르거나 열리지 않으면 None. width와 height는 회전을 적용한 원본 크기다."""
+    try:
+        with Image.open(preview) as im:
+            im.thumbnail((ANALYSIS_SIZE, ANALYSIS_SIZE))
+            small = _to_rgb(ImageOps.exif_transpose(im))
+    except Exception:
+        return None
+    return small if abs(small.width / small.height / (width / height) - 1) < 0.03 else None
+
+
+def analyze_photo(path: Path, rel_path: str, mtime_ns: int, thumb: Path, size: int = 0,
+                  preview: Path | None = None, decoding=nullcontext()) -> Analysis:
+    """decoding은 동시에 푸는 이미지 수를 묶는 세마포어. 파일을 읽지 못하면 OSError를 낸다."""
     taken_at, source = _fallback_date(path.name, mtime_ns)
     result = Analysis(taken_at, source, tags=path_tags(rel_path))
     if path.suffix.lower() in RAW_EXTS:
         result.error = "RAW 단독 파일은 미리보기와 유사도 비교를 지원하지 않습니다"
         return result
+    source_file = path
+    if preview is None and size <= MAX_IN_MEMORY:
+        # 이미지 라이브러리는 64KB씩 나눠 읽어 네트워크 드라이브에서 매우 느리다. 한 번에 읽고,
+        # 읽은 김에 해시도 구해 중복 확인 때 다시 읽지 않는다
+        data = path.read_bytes()
+        result.sha256 = hashlib.sha256(data).hexdigest()
+        source_file = io.BytesIO(data)
     try:
-        with Image.open(path) as im:
+        with decoding, Image.open(source_file) as im:
             width, height = im.size
             exif = im.getexif()
             details = exif.get_ifd(ExifTags.IFD.Exif)
@@ -197,10 +232,14 @@ def analyze_photo(path: Path, rel_path: str, mtime_ns: int, thumb: Path) -> Anal
             if isinstance(comment, str):
                 comment = comment.encode("utf-8", "ignore")
 
-            im.thumbnail((ANALYSIS_SIZE, ANALYSIS_SIZE))
-            small = _to_rgb(ImageOps.exif_transpose(im))
+            # 180도나 거울 방향은 가로세로 비율로 확인할 수 없으므로 원본을 쓴다
+            upright = exif.get(ExifTags.Base.Orientation, 1) in (1, 6, 8)
+            small = _open_preview(preview, width, height) if preview and upright else None
+            if small is None:
+                im.thumbnail((ANALYSIS_SIZE, ANALYSIS_SIZE))
+                small = _to_rgb(ImageOps.exif_transpose(im))
     except Exception as exc:  # 손상 파일 하나가 전체 스캔을 멈추면 안 된다
-        result.error = f"이미지를 열 수 없음: {exc}"[:300]
+        result.error = f"{UNREADABLE}: {exc}"[:300]
         return result
 
     gray = small.convert("L")
@@ -219,7 +258,10 @@ def analyze_photo(path: Path, rel_path: str, mtime_ns: int, thumb: Path) -> Anal
         result.tags.append("파노라마")
 
     small.thumbnail((THUMB_SIZE, THUMB_SIZE))
-    save_atomic(small, thumb)
+    try:
+        save_atomic(small, thumb)
+    except OSError as exc:  # 디스크가 가득 찬 것을 사진을 못 읽은 것으로 넘기면 안 된다
+        raise RuntimeError(f"썸네일을 저장할 수 없습니다: {exc}") from exc
     return result
 
 

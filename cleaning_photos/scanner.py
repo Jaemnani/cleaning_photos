@@ -3,8 +3,9 @@
 import json
 import os
 import threading
+import time
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -19,6 +20,7 @@ SKIP_DIRS = {"@eadir", "#recycle", "#snapshot", "@tmp", "$recycle.bin",
 
 MAX_LIVE_VIDEO_BYTES = 20 * 1024 * 1024
 MAX_PAIR_GAP_NS = 60 * 10**9
+READERS = 8  # 네트워크 드라이브는 응답을 기다리는 시간이 길어 CPU 수보다 많이 동시에 읽는다
 PRIMARY_EXTS = media.PHOTO_EXTS + media.RAW_EXTS + media.VIDEO_EXTS
 
 
@@ -82,32 +84,40 @@ def walk(root: Path, trash_dir: Path | None = None) -> tuple[list[FoundFile], li
         r = os.path.relpath(path, root).replace(os.sep, "/")
         return "" if r == "." else r
 
-    def on_error(exc: OSError) -> None:
-        unreadable.append(rel(exc.filename))
-
-    for folder, dirs, names in os.walk(root, onerror=on_error):
-        dirs[:] = [d for d in dirs
-                   if d.lower() not in SKIP_DIRS and d != TRASH_DIR
-                   and os.path.join(os.path.abspath(folder), d) != trash]
-        in_folder = []
-        for name in names:
-            if name.startswith("._") or os.path.splitext(name)[1].lower() not in wanted:
-                continue
-            path = os.path.join(folder, name)
+    folders = [os.fspath(root)]
+    while folders:
+        folder = folders.pop()
+        try:
+            with os.scandir(folder) as listing:
+                entries = list(listing)
+        except OSError:
+            unreadable.append(rel(folder))
+            continue
+        in_folder, inside = [], []
+        for entry in entries:
+            name = entry.name
             try:
-                path.encode("utf-8")
-            except UnicodeEncodeError:
-                bad_names += 1
-                continue
-            try:
-                if os.path.islink(path):
+                if entry.is_symlink() or getattr(entry, "is_junction", bool)():
                     continue
-                st = os.stat(path)
+                if entry.is_dir(follow_symlinks=False):
+                    if (name.lower() not in SKIP_DIRS and name != TRASH_DIR
+                            and os.path.abspath(entry.path) != trash):
+                        inside.append(entry.path)
+                    continue
+                if name.startswith("._") or os.path.splitext(name)[1].lower() not in wanted:
+                    continue
+                try:
+                    entry.path.encode("utf-8")
+                except UnicodeEncodeError:
+                    bad_names += 1
+                    continue
+                st = entry.stat()  # Windows에서는 폴더 목록에 딸려 온 값이라 파일마다 묻지 않는다
             except OSError:
-                unreadable.append(rel(path))
+                unreadable.append(rel(entry.path))
                 continue
-            in_folder.append(FoundFile(rel(path), st.st_size, st.st_mtime_ns))
+            in_folder.append(FoundFile(rel(entry.path), st.st_size, st.st_mtime_ns))
         found += _pair_companions(in_folder)
+        folders += sorted(inside, reverse=True)
     return found, unreadable, bad_names
 
 
@@ -120,6 +130,7 @@ class Progress:
     total: int = 0
     error: str | None = None
     summary: dict | None = None
+    elapsed: float = 0  # 지금 단계에 들인 시간(초). 남은 시간을 어림하는 데 쓴다
 
 
 class Scanner:
@@ -128,7 +139,11 @@ class Scanner:
         self.db = db
         self.thumbs = thumbs
         self.trash_dir = trash_dir
-        self.workers = workers or min(4, os.cpu_count() or 1)
+        self.workers = workers or READERS
+        # 푸는 중인 이미지는 장당 수십 MB라, 메모리가 작은 NAS를 위해 CPU 수만큼만 동시에 푼다
+        self.decoding = threading.BoundedSemaphore(os.cpu_count() or 1)
+        self.stopping = threading.Event()
+        self.phase_started = 0.0
         self.progress = Progress()
         # 스캔과 파일 이동이 겹치면 색인이 어긋나므로 이 락을 함께 쓴다
         self.lock = threading.Lock()
@@ -142,6 +157,7 @@ class Scanner:
     def start(self, library_id: int) -> bool:
         if not self.lock.acquire(blocking=False):
             return False
+        self.stopping.clear()
         self.progress = Progress(running=True, library_id=library_id, phase="파일 찾는 중")
         threading.Thread(target=self._run_locked, args=(library_id,), daemon=True).start()
         return True
@@ -155,8 +171,33 @@ class Scanner:
             self.progress.running = False
             self.lock.release()
 
+    def stop(self) -> None:
+        """하던 파일까지만 끝내고 멈춘다. 다시 스캔하면 남은 파일부터 이어진다."""
+        self.stopping.set()
+
     def status(self) -> dict:
-        return asdict(self.progress)
+        return asdict(self.progress) | {"elapsed": time.monotonic() - self.phase_started}
+
+    def _phase(self, name: str, total: int) -> None:
+        self.phase_started = time.monotonic()
+        self.progress.done, self.progress.total, self.progress.phase = 0, total, name
+
+    def _each(self, items, work):
+        """여러 파일을 동시에 처리하고 끝나는 대로 돌려준다. 멈추라고 하면 새로 시작하지 않는다."""
+        items, running = iter(items), set()
+        with ThreadPoolExecutor(self.workers) as pool:
+            while True:
+                while len(running) < self.workers * 2 and not self.stopping.is_set():
+                    item = next(items, None)
+                    if item is None:
+                        break
+                    running.add(pool.submit(work, item))
+                if not running:
+                    return
+                finished, running = wait(running, return_when=FIRST_COMPLETED)
+                for future in finished:
+                    self.progress.done += 1
+                    yield future.result()
 
     def scan(self, library_id: int) -> dict:
         with self.db.connect() as con:
@@ -174,30 +215,37 @@ class Scanner:
             raise RuntimeError("폴더가 비어 있습니다. 드라이브나 NAS가 연결되어 있는지 확인하세요. "
                                "기존 색인은 그대로 두었습니다.")
 
+        self.preview_folders: dict[Path, bool] = {}
         todo, moved, missing = self._sync_rows(library_id, found, unreadable)
-        self.progress.phase, self.progress.total = "사진 분석 중", len(todo)
-        errors = 0
-        with ThreadPoolExecutor(self.workers) as pool:
-            futures = {pool.submit(self._analyze, root, pid, f): (pid, f) for pid, f in todo}
-            batch = []
-            for future in as_completed(futures):
-                pid, f = futures.pop(future)
-                result = future.result()
-                errors += result.error is not None
-                batch.append((pid, f, result))
-                self.progress.done += 1
-                if len(batch) >= 50:
-                    self._save(batch)
-                    batch = []
-            self._save(batch)
+        self._phase("사진 분석 중", len(todo))
+        errors = analyzed = 0
+        batch, lost = [], False
+        for pid, f, result in self._each(todo, lambda item: self._analyze(root, *item)):
+            if result is None:
+                # 연결이 끊긴 동안의 사진을 '열 수 없음'으로 굳히지 않고, 다음 스캔에서 다시 읽는다
+                unreadable.append(f.rel_path)
+                if not lost and not root.is_dir():
+                    lost = True
+                    self.stopping.set()
+                continue
+            errors += result.error is not None
+            analyzed += 1
+            batch.append((pid, f, result))
+            if len(batch) >= 50:
+                self._save(batch)
+                batch = []
+        self._save(batch)
+        if lost:
+            raise RuntimeError(f"폴더 연결이 끊겼습니다: {root}. {analyzed:,}개까지 저장했습니다. "
+                               "다시 연결한 뒤 '다시 스캔'을 누르면 이어서 합니다.")
 
-        self.progress.phase = "중복 파일 확인 중"
         self._hash_same_size(library_id, root)
         with self.db.connect() as con:
             con.execute("UPDATE libraries SET scanned_at = ? WHERE id = ?",
                         (datetime.now().isoformat(timespec="seconds"), library_id))
             prune_tags(con)
-        return {"total": len(found), "analyzed": len(todo), "moved": moved, "missing": missing,
+        return {"total": len(found), "analyzed": analyzed, "remaining": len(todo) - analyzed,
+                "stopped": self.stopping.is_set(), "moved": moved, "missing": missing,
                 "errors": errors, "unreadable": len(unreadable) + bad_names}
 
     def _sync_rows(self, library_id: int, found: list[FoundFile], unreadable: list[str]):
@@ -240,7 +288,8 @@ class Scanner:
                     con.execute("UPDATE photos SET status = 'active', companions = ? WHERE id = ?",
                                 (json.dumps(f.companions), row["id"]))
                     # 분석이 끝나기 전에 중단된 행은 date_source가 비어 있다
-                    if row["date_source"] == "":
+                    # 전에 못 연 사진은 연결 문제였을 수 있으므로 다시 해본다
+                    if row["date_source"] == "" or (row["error"] or "").startswith(media.UNREADABLE):
                         todo.append((row["id"], f))
                     continue
                 if row:
@@ -258,13 +307,30 @@ class Scanner:
                 todo.append((pid, f))
         return todo, moved, len(gone)
 
-    def _analyze(self, root: Path, photo_id: int, f: FoundFile) -> media.Analysis:
+    def _analyze(self, root: Path, photo_id: int, f: FoundFile):
         self.preview_path(photo_id).unlink(missing_ok=True)
-        analyze = media.analyze_video if f.kind == "video" else media.analyze_photo
-        result = analyze(root / f.rel_path, f.rel_path, f.mtime_ns, self.thumb_path(photo_id))
+        path, thumb = root / f.rel_path, self.thumb_path(photo_id)
+        try:
+            if f.kind == "video":
+                with path.open("rb") as file:  # ffmpeg의 실패로는 연결이 끊긴 것을 구별할 수 없다
+                    file.read(1)
+                result = media.analyze_video(path, f.rel_path, f.mtime_ns, thumb)
+            else:
+                preview = (media.synology_preview(path, f.mtime_ns)
+                           if self._has_previews(path.parent) else None)
+                result = media.analyze_photo(path, f.rel_path, f.mtime_ns, thumb, f.size,
+                                             preview, self.decoding)
+        except OSError:
+            return photo_id, f, None
         if any(c.lower().endswith((".mov", ".mp4")) for c in f.companions):
             result.tags.append("라이브 포토")
-        return result
+        return photo_id, f, result
+
+    def _has_previews(self, folder: Path) -> bool:
+        """사진마다 묻지 않도록 폴더에 @eaDir이 있는지를 기억한다."""
+        if folder not in self.preview_folders:
+            self.preview_folders[folder] = (folder / "@eaDir").is_dir()
+        return self.preview_folders[folder]
 
     def _save(self, batch) -> None:
         with self.db.connect() as con:
@@ -273,10 +339,10 @@ class Scanner:
                     "UPDATE photos SET status = 'active', size = ?, mtime_ns = ?, taken_at = ?, "
                     "date_source = ?, width = ?, height = ?, camera = ?, phash = ?, colors = ?, "
                     "sharpness = ?, exposure = ?, is_screenshot = ?, error = ?, companions = ?, "
-                    "sha256 = NULL WHERE id = ?",
+                    "sha256 = ? WHERE id = ?",
                     (f.size, f.mtime_ns, a.taken_at.isoformat(timespec="seconds"), a.date_source,
                      a.width, a.height, a.camera, a.phash, a.colors, a.sharpness, a.exposure,
-                     a.is_screenshot, a.error, json.dumps(f.companions), pid))
+                     a.is_screenshot, a.error, json.dumps(f.companions), a.sha256, pid))
                 con.execute("DELETE FROM photo_tags WHERE photo_id = ? AND source = 'auto'", (pid,))
                 for tag in a.tags:
                     add_tag(con, [pid], tag, "auto")
@@ -288,13 +354,15 @@ class Scanner:
                 "AND sha256 IS NULL AND size > 0 AND EXISTS (SELECT 1 FROM photos q "
                 "WHERE q.library_id = p.library_id AND q.size = p.size AND q.id != p.id "
                 "AND q.status = 'active')", (library_id,)).fetchall()
-        self.progress.done, self.progress.total = 0, len(rows)
-        for row in rows:
+        self._phase("중복 파일 확인 중", len(rows))
+
+        def digest(row):
             try:
-                digest = media.sha256_file(root / row["rel_path"])
+                return media.sha256_file(root / row["rel_path"]), row["id"]
             except OSError:
-                continue
-            finally:
-                self.progress.done += 1
-            with self.db.connect() as con:
-                con.execute("UPDATE photos SET sha256 = ? WHERE id = ?", (digest, row["id"]))
+                return None
+
+        for result in self._each(rows, digest):
+            if result:
+                with self.db.connect() as con:
+                    con.execute("UPDATE photos SET sha256 = ? WHERE id = ?", result)

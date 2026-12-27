@@ -22,6 +22,9 @@ cleaning-photos
 
 **PC에서**: NAS의 사진 폴더를 네트워크 드라이브(SMB)로 연결하고 그 경로를 추가합니다.
 
+첫 스캔은 원본을 모두 네트워크로 읽습니다. 도중에 멈추거나 연결이 끊겨도 끝낸 사진은 저장되며, 다시 스캔하면 이어서 합니다.
+사진이 수만 장이면 아래처럼 NAS에서 실행하는 편이 빠릅니다.
+
 **NAS에서** (Container Manager / Docker): 저장소를 NAS에 두고 `.env`를 만든 뒤 실행합니다.
 
 ```
@@ -41,6 +44,7 @@ HTTP라서 비밀번호가 암호화되지 않으니 내부망에서만 쓰거�
 
 - 공유 공간은 보통 `/volume1/photo`, 개인 공간은 `/volume1/homes/사용자/Photos`입니다.
 - `@eaDir`, `#recycle`, `#snapshot`은 색인하지 않습니다.
+- Synology Photos가 `@eaDir`에 만들어 둔 미리보기(XL)가 보이면 원본을 푸는 대신 그것으로 분석합니다.
 - Synology Photos의 앨범·태그는 읽거나 바꾸지 않습니다. 정리 후 Synology Photos에 반영되지 않으면 다시 색인하세요.
 
 ### 아이폰·안드로이드

@@ -7,7 +7,7 @@ import os
 import secrets
 import string
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
@@ -88,7 +88,13 @@ def create_app(data_dir: Path, password: str | None = None,
                trash_dir: Path | None = None) -> FastAPI:
     db = Database(data_dir / "index.db")
     scanner = Scanner(db, data_dir / "thumbs", trash_dir=trash_dir)
-    app = FastAPI(title="Cleaning Photos")
+
+    @asynccontextmanager
+    async def lifespan(_):
+        yield
+        scanner.stop()  # 프로그램을 끌 때 남은 사진을 다 분석할 때까지 기다리지 않는다
+
+    app = FastAPI(title="Cleaning Photos", lifespan=lifespan)
     app.state.scanner = scanner
 
     @app.middleware("http")
@@ -219,6 +225,11 @@ def create_app(data_dir: Path, password: str | None = None,
         if not scanner.start(library_id):
             raise HTTPException(409, "다른 작업이 진행 중입니다")
         return scanner.status()
+
+    @app.post("/api/scan/stop")
+    def stop_scan():
+        scanner.stop()
+        return {"ok": True}
 
     @app.get("/api/scan")
     def scan_status():

@@ -1099,6 +1099,16 @@ async function startScan() {
   await post(`libraries/${state.library}/scan`);
   await pollScan();
 }
+/** 속도가 들쭉날쭉한 초반에는 어림하지 않는다. */
+function timeLeft({ done, total, elapsed }) {
+  if (done < 30 || elapsed < 15) return "";
+  const minutes = Math.ceil((total - done) * elapsed / done / 60);
+  return `, 약 ${minutes < 60 ? `${minutes}분` : `${Math.floor(minutes / 60)}시간 ${minutes % 60}분`} 남음`;
+}
+$("#stop-scan").onclick = guard(async () => {
+  await post("scan/stop");
+  $("#stop-scan").disabled = true;
+});
 async function pollScan() {
   clearTimeout(scanTimer);
   let status;
@@ -1111,16 +1121,18 @@ async function pollScan() {
   const bar = $("#progress");
   bar.hidden = !status.running;
   $("#scan").disabled = status.running;
+  if (!status.running) $("#stop-scan").disabled = false;
   if (status.running) {
     pollScan.active = true;
     const meter = bar.querySelector("progress");
     if (status.total) { meter.max = status.total; meter.value = status.done; } else meter.removeAttribute("value");
-    bar.querySelector("span").textContent = status.phase + (status.total ? ` ${number(status.done)} / ${number(status.total)}` : "");
+    bar.querySelector("span").textContent = status.phase + (status.total ? ` ${number(status.done)} / ${number(status.total)}${timeLeft(status)}` : "");
     scanTimer = setTimeout(pollScan, 700);
   } else if (pollScan.active) {
     pollScan.active = false;
     const s = status.summary;
-    toast(status.error ?? `스캔 완료: ${number(s.total)}개 중 ${number(s.analyzed)}개 분석` +
+    toast(status.error ?? (s.stopped ? `스캔을 멈췄습니다. ${number(s.remaining)}개가 남았고, 다시 스캔하면 이어서 합니다`
+      : `스캔 완료: ${number(s.total)}개 중 ${number(s.analyzed)}개 분석`) +
       (s.errors ? `, ${number(s.errors)}개는 미리보기 불가` : "") + (s.unreadable ? `, ${number(s.unreadable)}곳은 읽지 못함` : ""));
     await render();
   }

@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image, ImageFilter
 
+from cleaning_photos import media
 from cleaning_photos.app import create_app
 from cleaning_photos.media import date_from_filename, path_tags
 
@@ -311,6 +312,62 @@ def test_old_index_gains_favorites(root, tmp_path):
     con.commit()
     con.close()
     assert not Client(root, tmp_path / "old").photos()["a.jpg"]["favorite"]
+
+
+def test_lost_connection_is_resumed(app, root, monkeypatch):
+    for i in range(30):
+        save(root / f"{i:02d}.jpg", scene(i, (120, 90)), "2024:05:01 10:00:00")
+    read, away = media.Path.read_bytes, root.with_name("away")
+
+    def drop(path):
+        if path.name == "10.jpg" and root.exists():
+            root.rename(away)                                        # NAS 연결이 끊긴다
+        return read(path)
+    monkeypatch.setattr(media.Path, "read_bytes", drop)
+    status = app.scan()
+    assert "끊겼습니다" in status["error"]
+    monkeypatch.undo()
+    away.rename(root)
+    summary = app.scan()["summary"]
+    assert 0 < summary["analyzed"] < 30 and summary["errors"] == 0    # 끝낸 사진은 다시 하지 않는다
+    assert not any(p["error"] for p in app.photos().values())
+
+
+def test_scan_can_stop_and_resume(app, root, monkeypatch):
+    for i in range(60):
+        save(root / f"{i:02d}.jpg", scene(i, (120, 90)), "2024:05:01 10:00:00")
+    analyze = media.analyze_photo
+
+    def slow(*args):
+        if args[0].name == "05.jpg":
+            app.post("scan/stop")
+        return analyze(*args)
+    monkeypatch.setattr(media, "analyze_photo", slow)
+    first = app.scan()["summary"]
+    monkeypatch.undo()
+    assert first["stopped"] and first["analyzed"] + first["remaining"] == 60 and first["remaining"] > 0
+    second = app.scan()["summary"]
+    assert not second["stopped"] and second["analyzed"] == first["remaining"]
+
+
+def test_synology_preview_is_used_only_when_it_matches(tmp_path):
+    photo = save(tmp_path / "a.jpg", scene(1), "2024:05:01 10:00:00")
+    preview = tmp_path / "@eaDir" / "a.jpg" / "SYNOPHOTO_THUMB_XL.jpg"
+    save(preview, scene(1, (1280, 960)))
+    mtime = photo.stat().st_mtime_ns
+
+    def analyze(use):
+        return media.analyze_photo(photo, "a.jpg", mtime, tmp_path / "t.jpg", 1, use)
+    original = analyze(None)
+    found = media.synology_preview(photo, mtime)
+    light = analyze(found)
+    assert found == preview and light.sha256 is None and original.sha256
+    assert (light.width, light.height, light.date_source) == (1200, 900, "exif")
+    distance = np.unpackbits(np.frombuffer(light.phash, np.uint8) ^ np.frombuffer(original.phash, np.uint8)).sum()
+    assert distance <= 4
+    save(preview, scene(2, (960, 1280)))                             # 방향이 다르면 원본을 쓴다
+    assert analyze(preview).phash == original.phash
+    assert media.synology_preview(photo, preview.stat().st_mtime_ns + 1) is None
 
 
 def test_failed_group_is_not_counted_as_done(app, root):

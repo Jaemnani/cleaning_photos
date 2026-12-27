@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS photos (
     colors BLOB,                            -- 4x4 RGB
     sharpness REAL, exposure REAL,
     is_screenshot INTEGER NOT NULL DEFAULT 0,
-    sha256 TEXT,                            -- 같은 크기의 파일이 있을 때만 계산
+    sha256 TEXT,                            -- 분석할 때 원본을 다 읽었거나, 같은 크기의 파일이 있을 때
     companions TEXT NOT NULL DEFAULT '[]',  -- 라이브 포토 MOV, AAE, RAW 등 상대 경로 JSON
     kept INTEGER NOT NULL DEFAULT 0,        -- 사용자가 남기기로 확정
     favorite INTEGER NOT NULL DEFAULT 0,
