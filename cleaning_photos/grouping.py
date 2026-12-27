@@ -161,6 +161,8 @@ def build_groups(con: sqlite3.Connection, library_id: int, sensitivity: str = "n
             item["keep"] = bool(item["row"]["kept"]) or (
                 not item["duplicate"] and survivors < keep)
             survivors += item["keep"]
+            # 즐겨찾기는 덤으로 남긴다. 장수에 넣으면 이미 남기기로 본 다른 사진이 버림으로 바뀐다
+            item["keep"] = item["keep"] or bool(item["row"]["favorite"])
         result.append({
             "day": day,
             "exact": len({m["sha256"] or m["id"] for m in members}) == 1,

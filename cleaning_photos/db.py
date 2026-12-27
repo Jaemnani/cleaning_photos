@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS photos (
     sha256 TEXT,                            -- 같은 크기의 파일이 있을 때만 계산
     companions TEXT NOT NULL DEFAULT '[]',  -- 라이브 포토 MOV, AAE, RAW 등 상대 경로 JSON
     kept INTEGER NOT NULL DEFAULT 0,        -- 사용자가 남기기로 확정
+    favorite INTEGER NOT NULL DEFAULT 0,
     trashed_at TEXT,
     trash_moves TEXT,                       -- [[원래 절대경로, 휴지통 절대경로], ...]
     error TEXT
@@ -72,6 +73,8 @@ class Database:
         with self.connect() as con:
             con.execute("PRAGMA journal_mode=WAL")
             con.executescript(SCHEMA)
+            if "favorite" not in {c["name"] for c in con.execute("PRAGMA table_info(photos)")}:
+                con.execute("ALTER TABLE photos ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0")
 
     @contextmanager
     def connect(self):

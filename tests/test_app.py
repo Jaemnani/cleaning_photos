@@ -1,6 +1,8 @@
 import io
 import os
+import sqlite3
 import time
+import zipfile
 from datetime import datetime
 
 import numpy as np
@@ -258,6 +260,57 @@ def test_unknown_dates_are_reviewed_as_one_day(app, root):
     assert (unknown()["done"], unknown()["remaining"]) == (1, 1)
     app.post(f"libraries/{app.lib}/reset-reviews")
     assert (unknown()["done"], unknown()["remaining"]) == (0, 2)     # 남은 두 장이 다시 나온다
+
+
+def test_favorites_are_kept_and_downloaded(app, root):
+    burst(root)
+    save(root / "다른 폴더" / "IMG_0001.JPG", scene(9), "2024:07:01 10:00:00")
+    save(root / "또" / "img_0001.jpg", scene(10), "2024:07:02 10:00:00")
+    app.scan()
+    group = app.groups()["groups"][0]["items"]
+    kept = [p["id"] for p in group if p["keep"]]
+    dropped = next(p for p in group if not p["keep"])
+    app.post("favorites", ids=[dropped["id"]], on=True)
+    again = app.groups()["groups"][0]["items"]
+    assert {p["id"] for p in again if p["keep"]} == {*kept, dropped["id"]}  # 다른 사진의 추천은 그대로
+    app.post("groups/resolve-all", library_id=app.lib)
+    assert dropped["path"] in app.photos()
+
+    def fetch(path, **params):
+        r = app.http.get(f"/api/{path}", params=params)
+        return r, r.headers.get("content-disposition", "")
+    one, name = fetch("favorites/download", library_id=app.lib)      # 한 장이면 ZIP으로 묶지 않는다
+    assert one.content == (root / dropped["path"]).read_bytes() and "attachment" in name
+
+    others = [p["id"] for path, p in app.photos().items() if "/" in path]
+    app.post("favorites", ids=others, on=True)
+    assert app.get("libraries")[0]["favorites"] == 3
+    assert len(app.photos(favorite=True)) == 3
+    many, name = fetch("favorites/download", library_id=app.lib)
+    archive = zipfile.ZipFile(io.BytesIO(many.content))
+    assert archive.testzip() is None and ".zip" in name
+    names = archive.namelist()
+    assert "IMG_0001.JPG" in names and "img_0001 (2).jpg" in names
+    assert archive.read("IMG_0001.JPG") == (root / "다른 폴더" / "IMG_0001.JPG").read_bytes()
+
+    (root / "또" / "img_0001.jpg").unlink()                           # 빠진 파일은 압축 파일 안에 적힌다
+    archive = zipfile.ZipFile(io.BytesIO(fetch("favorites/download", library_id=app.lib)[0].content))
+    assert "img_0001.jpg" in archive.read("받지 못한 파일.txt").decode()
+    may = fetch("favorites/download", library_id=app.lib, bucket="2024-05")[0]
+    assert may.content == (root / dropped["path"]).read_bytes()
+    app.post("favorites", ids=[dropped["id"], *others], on=False)
+    assert fetch("favorites/download", library_id=app.lib)[0].status_code == 404
+
+
+def test_old_index_gains_favorites(root, tmp_path):
+    save(root / "a.jpg", scene(1), "2024:05:01 10:00:00")
+    app = Client(root, tmp_path / "old")
+    app.scan()
+    con = sqlite3.connect(tmp_path / "old" / "index.db")
+    con.execute("ALTER TABLE photos DROP COLUMN favorite")
+    con.commit()
+    con.close()
+    assert not Client(root, tmp_path / "old").photos()["a.jpg"]["favorite"]
 
 
 def test_failed_group_is_not_counted_as_done(app, root):

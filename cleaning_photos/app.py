@@ -13,11 +13,12 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import media, trash
+from .archive import stream_zip
 from .db import Database, add_tag, prune_tags
 from .grouping import UNKNOWN_DAY, build_groups, day_of
 from .scanner import Scanner
@@ -44,6 +45,10 @@ class LibraryIn(BaseModel):
 
 class Ids(BaseModel):
     ids: list[int] = Field(max_length=20000)
+
+
+class FavoriteIn(Ids):
+    on: bool
 
 
 class TagIn(Ids):
@@ -143,6 +148,7 @@ def create_app(data_dir: Path, password: str | None = None,
             "taken_at": r["taken_at"], "date_source": r["date_source"], "width": r["width"],
             "height": r["height"], "camera": r["camera"], "error": r["error"],
             "companions": json.loads(r["companions"]), "tags": tags[r["id"]],
+            "favorite": bool(r["favorite"]),
             "version": r["mtime_ns"] % 10**12,
         } for r in rows]
 
@@ -170,6 +176,7 @@ def create_app(data_dir: Path, password: str | None = None,
             return [dict(r) for r in con.execute(
                 "SELECT l.*, COUNT(p.id) AS photos, COALESCE(SUM(p.size), 0) AS size, "
                 "COALESCE(SUM(p.date_source = 'mtime'), 0) AS uncertain, "
+                "COALESCE(SUM(p.favorite), 0) AS favorites, "
                 "COUNT(p.error) AS errors FROM libraries l LEFT JOIN photos p "
                 "ON p.library_id = l.id AND p.status = 'active' GROUP BY l.id ORDER BY l.path")]
 
@@ -220,7 +227,7 @@ def create_app(data_dir: Path, password: str | None = None,
     # ------------------------------------------------------------ 보기
 
     def filters(library_id: int, tag: str | None, period: str, bucket: str | None,
-                uncertain: bool):
+                uncertain: bool, favorite: bool):
         where, params = ["library_id = ?", "status = 'active'"], [library_id]
         if tag:
             where.append("id IN (SELECT photo_id FROM photo_tags JOIN tags ON tags.id = tag_id "
@@ -228,6 +235,8 @@ def create_app(data_dir: Path, password: str | None = None,
             params.append(tag)
         if uncertain:  # 촬영일을 몰라 파일 수정일을 쓴 사진
             where.append("date_source = 'mtime'")
+        if favorite:
+            where.append("favorite = 1")
         if bucket:
             where.append(f"{PERIOD_SQL[period]} = ?")
             params.append(bucket)
@@ -235,8 +244,8 @@ def create_app(data_dir: Path, password: str | None = None,
 
     @app.get("/api/periods")
     def periods(library_id: int, period: Period = "month", tag: str | None = None,
-                uncertain: bool = False):
-        where, params = filters(library_id, tag, period, None, uncertain)
+                uncertain: bool = False, favorite: bool = False):
+        where, params = filters(library_id, tag, period, None, uncertain, favorite)
         with db.connect() as con:
             return [dict(r) for r in con.execute(
                 f"SELECT {PERIOD_SQL[period]} AS bucket, COUNT(*) AS count FROM photos "
@@ -244,9 +253,9 @@ def create_app(data_dir: Path, password: str | None = None,
 
     @app.get("/api/photos")
     def photos(library_id: int, period: Period = "month", bucket: str | None = None,
-               tag: str | None = None, uncertain: bool = False, before: str | None = None,
-               before_id: int = 0, limit: int = Query(200, ge=1, le=1000)):
-        where, params = filters(library_id, tag, period, bucket, uncertain)
+               tag: str | None = None, uncertain: bool = False, favorite: bool = False,
+               before: str | None = None, before_id: int = 0, limit: int = Query(200, ge=1, le=1000)):
+        where, params = filters(library_id, tag, period, bucket, uncertain, favorite)
         if before:
             where += " AND (taken_at, id) < (?, ?)"
             params += [before, before_id]
@@ -290,6 +299,39 @@ def create_app(data_dir: Path, password: str | None = None,
             except Exception as exc:
                 raise HTTPException(415, "이 형식은 미리 볼 수 없습니다") from exc
         return FileResponse(preview)
+
+    # ------------------------------------------------------------ 즐겨찾기와 다운로드
+
+    @app.post("/api/favorites")
+    def favorite(body: FavoriteIn):
+        with db.connect() as con:
+            con.executemany("UPDATE photos SET favorite = ? WHERE id = ? AND status = 'active'",
+                            [(body.on, pid) for pid in body.ids])
+        return {"ok": True}
+
+    @app.get("/api/photos/{photo_id}/download")
+    def download(photo_id: int):
+        path = find(photo_id)
+        if not path.is_file():
+            raise HTTPException(404, "파일을 찾을 수 없습니다")
+        return FileResponse(path, filename=path.name)
+
+    @app.get("/api/favorites/download")
+    def download_favorites(library_id: int, period: Period = "month", bucket: str | None = None):
+        """원본 그대로 내려보낸다. 한 장이면 그 파일을, 여러 장이면 ZIP을 보낸다."""
+        where, params = filters(library_id, None, period, bucket, False, True)
+        with db.connect() as con:
+            root = con.execute("SELECT path FROM libraries WHERE id = ?", (library_id,)).fetchone()
+            rows = con.execute(f"SELECT id, rel_path FROM photos WHERE {where} "
+                               "ORDER BY taken_at, id", params).fetchall()
+        if not rows:
+            raise HTTPException(404, "즐겨찾기한 사진이 없습니다")
+        if len(rows) == 1:
+            return download(rows[0]["id"])
+        return StreamingResponse(
+            stream_zip(Path(root["path"]) / r["rel_path"] for r in rows),
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="favorites-{datetime.now():%Y-%m-%d}.zip"'})
 
     # ------------------------------------------------------------ 태그
 

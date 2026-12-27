@@ -30,7 +30,7 @@ const post = (path, body) => api(path, { method: "POST", body: body ?? {} });
 
 const state = {
   libraries: [], library: null, tab: "browse",
-  period: "month", bucket: null, tag: null, uncertain: false,
+  period: "month", bucket: null, tag: null, uncertain: false, favorite: false,
   sensitivity: "normal", keep: 1, exactOnly: false,
 };
 let photos = [];                 // 현재 화면에 보이는 사진 (크게 보기의 이전/다음 순서)
@@ -99,6 +99,30 @@ function badge(photo) {
   return null;
 }
 
+// ---------------------------------------------------------------- 즐겨찾기와 다운로드
+
+/** 파일 저장은 브라우저에 맡긴다. 큰 파일도 메모리에 올리지 않고 진행 상황이 보인다. */
+function download(path, query = {}) {
+  const params = new URLSearchParams(Object.entries(query).filter(([, v]) => v != null));
+  const link = el("a", { href: `/api/${path}?${params}`, download: true });
+  document.body.append(link);
+  link.click();
+  link.remove();
+}
+let favoriteQueue = Promise.resolve();  // 빠르게 여러 번 눌러도 누른 순서대로 저장한다
+function saveFavorite(ids, on) {
+  const saved = favoriteQueue.then(() => post("favorites", { ids, on }));
+  favoriteQueue = saved.catch(() => {});
+  return saved;
+}
+async function toggleFavorite(photo, paint) {
+  const on = !photo.favorite;
+  const set = (value) => { photo.favorite = value; paint(); };
+  set(on);
+  try { await saveFavorite([photo.id], on); } catch (error) { set(!on); throw error; }
+}
+const star = (on) => el("span", { class: "star-icon", "aria-hidden": "true" }, on ? "★" : "☆");
+
 // ---------------------------------------------------------------- 사진 격자와 선택
 
 let lastPicked = null;
@@ -117,9 +141,9 @@ function tile(photo) {
   });
   box.checked = selected.has(photo.id);
   const mark = badge(photo);
-  return el("div", { class: "tile", "data-id": photo.id },
+  return el("div", { class: `tile ${photo.favorite ? "favorite" : ""}`, "data-id": photo.id },
     el("button", { "aria-label": `${fileName(photo)} 크게 보기`, onclick: () => openViewer(photo) }, image(photo)),
-    box, mark && el("span", { class: "badge" }, mark));
+    box, mark && el("span", { class: "badge" }, mark), el("span", { class: "star", title: "즐겨찾기" }, "★"));
 }
 function select(ids, on) {
   for (const id of ids) on ? selected.add(id) : selected.delete(id);
@@ -153,6 +177,12 @@ function renderSelection() {
     await render();
   });
   bar.replaceChildren(label,
+    el("button", { onclick: guard(async () => {
+      await saveFavorite(ids(), !state.favorite);
+      toast(`${number(count)}장을 즐겨찾기${state.favorite ? "에서 뺐습니다" : "에 넣었습니다"}`);
+      selected.clear();
+      await render();
+    }) }, state.favorite ? "즐겨찾기 해제" : "즐겨찾기"),
     el("form", { onsubmit: change("add", (n) => `에 '${n}' 태그를 달았습니다`) },
       input, el("button", { class: "primary" }, "태그 달기")),
     el("button", { onclick: change("remove", (n) => `에서 '${n}' 태그를 뗐습니다`) }, "태그 떼기"),
@@ -166,8 +196,8 @@ function renderSelection() {
 // ---------------------------------------------------------------- 둘러보기
 
 /** 조건 하나로 둘러보기를 연다. bucket은 달(YYYY-MM)이다. */
-function browse({ tag = null, uncertain = false, bucket = null }) {
-  Object.assign(state, { tab: "browse", tag, uncertain, bucket }, bucket && { period: "month" });
+function browse({ tag = null, uncertain = false, favorite = false, bucket = null }) {
+  Object.assign(state, { tab: "browse", tag, uncertain, favorite, bucket }, bucket && { period: "month" });
   selected.clear();
   render();
 }
@@ -175,7 +205,7 @@ function browse({ tag = null, uncertain = false, bucket = null }) {
 async function renderBrowse(view, token) {
   const library_id = state.library;
   const [periods, tags] = await Promise.all([
-    api("periods", { library_id, period: state.period, tag: state.tag, uncertain: state.uncertain }),
+    api("periods", { library_id, period: state.period, tag: state.tag, uncertain: state.uncertain, favorite: state.favorite }),
     api("tags", { library_id }),
   ]);
   if (token !== renderToken) return;
@@ -188,9 +218,10 @@ async function renderBrowse(view, token) {
   const total = periods.reduce((sum, p) => sum + p.count, 0);
   const side = el("aside", { class: "side" },
     el("h3", {}, "주제"),
-    item("모든 주제", library.photos, !state.tag && !state.uncertain, { tag: null, uncertain: false, bucket: null }),
-    library.uncertain > 0 && item("날짜가 불확실한 사진", library.uncertain, state.uncertain, { tag: null, uncertain: true, bucket: null }),
-    tags.map((t) => item(t.name, t.count, state.tag === t.name, { tag: t.name, uncertain: false, bucket: null })),
+    item("모든 주제", library.photos, !state.tag && !state.uncertain && !state.favorite, { tag: null, uncertain: false, favorite: false, bucket: null }),
+    item("★ 즐겨찾기", library.favorites, state.favorite, { tag: null, uncertain: false, favorite: true, bucket: null }),
+    library.uncertain > 0 && item("날짜가 불확실한 사진", library.uncertain, state.uncertain, { tag: null, uncertain: true, favorite: false, bucket: null }),
+    tags.map((t) => item(t.name, t.count, state.tag === t.name, { tag: t.name, uncertain: false, favorite: false, bucket: null })),
     el("h3", {}, "기간"),
     el("div", { class: "segmented" }, [["day", "일"], ["week", "주"], ["month", "월"]].map(([value, label]) =>
       el("button", { "aria-pressed": String(state.period === value), onclick: go({ period: value, bucket: null }) }, label))),
@@ -203,9 +234,15 @@ async function renderBrowse(view, token) {
 
   photos = [];
   if (!periods.length) {
-    content.append(el("p", { class: "muted none" }, "표시할 사진이 없습니다. 폴더에 사진을 추가했다면 다시 스캔하세요."));
+    content.append(el("p", { class: "muted none" }, state.favorite
+      ? "즐겨찾기한 사진이 없습니다. 정리 화면에서 S를 누르거나, 사진을 크게 보며 '즐겨찾기'를 누르세요."
+      : "표시할 사진이 없습니다. 폴더에 사진을 추가했다면 다시 스캔하세요."));
     return;
   }
+  if (state.favorite) content.append(el("div", { class: "none row" },
+    el("button", { class: "primary", onclick: () => download("favorites/download", { library_id, period: state.period, bucket: state.bucket }) },
+      state.bucket ? `${bucketLabel(state.bucket)} 다운로드` : "모두 다운로드"),
+    el("span", { class: "muted" }, "원본 그대로 받습니다. 두 장부터는 ZIP 하나로 묶습니다.")));
   if (state.uncertain) content.append(el("p", { class: "muted none" },
     "촬영일 정보가 없어 파일 수정일로 분류한 사진입니다. 실제로 찍은 날과 다를 수 있습니다. 사진을 누르면 파일명을 볼 수 있습니다."));
   const counts = new Map(periods.map((p) => [p.bucket, p.count]));
@@ -216,7 +253,7 @@ async function renderBrowse(view, token) {
     try {
       const last = photos.at(-1);
       const page = await api("photos", {
-        library_id, period: state.period, bucket: state.bucket, tag: state.tag, uncertain: state.uncertain,
+        library_id, period: state.period, bucket: state.bucket, tag: state.tag, uncertain: state.uncertain, favorite: state.favorite,
         before: last?.taken_at, before_id: last?.id, limit: 200,
       });
       if (token !== renderToken) { finished = true; return; }
@@ -239,7 +276,7 @@ async function renderBrowse(view, token) {
     const ids = [];
     let last = null;
     for (;;) {
-      const page = await api("photos", { library_id, period: state.period, bucket, tag: state.tag, uncertain: state.uncertain,
+      const page = await api("photos", { library_id, period: state.period, bucket, tag: state.tag, uncertain: state.uncertain, favorite: state.favorite,
         before: last?.taken_at, before_id: last?.id, limit: 1000 });
       ids.push(...page.map((p) => p.id));
       last = page.at(-1);
@@ -275,6 +312,8 @@ async function renderClean(view, token) {
     token, query, groups: [], days: new Map(), current: null, busy: false,
     months: progress.months,     // 정리 순서대로 놓인 { month, remaining, done }
     order: progress.order, uncertain: progress.uncertain,
+    favorites: state.libraries.find((l) => l.id === state.library).favorites,
+    saveAll: el("button", { class: "link", title: "즐겨찾기한 사진의 원본을 내려받습니다", onclick: () => download("favorites/download", { library_id: state.library }) }),
     strays: progress.strays,     // 전체 기간에서 뺀, 몇 장만 동떨어진 달
     removable: progress.removable, bytes: progress.removable_bytes,
     lo: 0, hi: -1,               // 목록에 불러온 달의 범위
@@ -314,7 +353,7 @@ async function renderClean(view, token) {
           await post(`libraries/${state.library}/reset-reviews`);
           await render();
         }) }, "검토한 묶음 다시 보기"),
-        el("p", { class: "muted" }, "단축키: ← → 사진, ↑ ↓ 묶음, Space 남김/버림, E 전부 남김, D 전부 버림, F 이 묶음 적용, Shift+F 검토한 묶음 모두 적용, Z 되돌리기"))),
+        el("p", { class: "muted" }, "단축키: ← → 사진, ↑ ↓ 묶음, Space 남김/버림, E 전부 남김, D 전부 버림, S 즐겨찾기, F 이 묶음 적용, Shift+F 검토한 묶음 모두 적용, Z 되돌리기"))),
       remaining > 0 && el("button", { onclick: guard(applyAll) }, "추천대로 모두 정리")),
     any && c.timeline.node || "",
     remaining ? el("div", { class: "clean" }, c.list, c.detail)
@@ -435,6 +474,7 @@ function buildTimeline(c) {
   t.node = el("section", { class: "timeline" },
     el("div", { class: "tl-head" }, t.now,
       el("span", { class: "muted" }, el("i", { class: "key done" }), "완료", el("i", { class: "key" }), "남음"),
+      c.saveAll,
       c.uncertain > 0 && el("button", { class: "link", title: "촬영일 정보가 없어 파일 수정일을 썼습니다. 날짜와 상관없이 한곳에 모아 두었습니다. 누르면 하나씩 정리합니다.",
         onclick: guard(async () => {
           const month = c.months.find((m) => m.month === UNKNOWN && m.remaining > 0);
@@ -602,11 +642,12 @@ function pickTile(group, index) {
   const mark = el("button", { class: "mark", "data-keys": true, onclick: () => setKeep(group, [photo.id], !group.keeps.get(photo.id)) });
   const node = el("div", { class: "pick" },
     el("button", { class: "shot", "data-keys": true, "aria-label": `${fileName(photo)} 크게 비교`,
-      onclick: () => focusGroup(group, index) }, image(photo)), mark);
+      onclick: () => focusGroup(group, index) }, image(photo)), mark, el("span", { class: "star", title: "즐겨찾기" }, "★"));
   return { node, paint(active) {
     const keep = group.keeps.get(photo.id);
     node.classList.toggle("keep", keep);
     node.classList.toggle("active", active);
+    node.classList.toggle("favorite", photo.favorite);
     mark.textContent = keep ? "남김" : "버림";
     mark.setAttribute("aria-label", `${fileName(photo)} ${keep ? "남김, 버림으로 바꾸기" : "버림, 남김으로 바꾸기"}`);
   } };
@@ -617,6 +658,19 @@ function setKeep(group, ids, keep) {
   setReviewed(group, true);
   if (clean.current !== group) focusGroup(group, group.items.findIndex((p) => p.id === ids[0]));
   else { paintGroup(group); paintDetail(); }
+}
+
+/** 즐겨찾기한 사진은 남길 사진이므로 버림이었다면 남김으로 바꾼다. */
+async function starPhoto(group, photo) {
+  const c = clean;
+  if (!photo.favorite && !group.keeps.get(photo.id)) setKeep(group, [photo.id], true);
+  await toggleFavorite(photo, () => {
+    c.favorites += photo.favorite ? 1 : -1;
+    if (clean !== c) return;
+    if (c.groups.includes(group)) paintGroup(group);
+    paintSummary();
+    if (c.current === group) paintDetail();
+  });
 }
 
 function paintGroup(group) {
@@ -634,6 +688,8 @@ function paintGroup(group) {
 }
 function paintSummary() {
   const c = clean;
+  c.saveAll.hidden = !c.favorites;
+  c.saveAll.textContent = `★ 즐겨찾기 ${number(c.favorites)}장 다운로드`;
   const all = chronological(c), done = sum(all, "done"), total = done + sum(all, "remaining");
   c.summary.replaceChildren(...(total ? [
     el("strong", {}, binLabel(dated(c).length ? all.filter((m) => m.month !== UNKNOWN) : all)),
@@ -780,10 +836,13 @@ function paintDetail() {
   c.head.replaceChildren(
     el("strong", {}, ids.length < 2 ? "비슷한 사진 없음" : `${group.exact ? "같은 파일" : "비슷한 사진"} ${ids.length}장 중 ${group.index + 1}번째`),
     el("span", { class: "muted caption" }, [photo.path, photo.date_source === "mtime" ? `수정일 ${photo.taken_at.slice(0, 10)}` : photo.taken_at.slice(11), photo.width && `${photo.width}×${photo.height}`, bytes(photo.size), badge(photo)].filter(Boolean).join(" · ")),
-    ...(photo.reasons.length ? [el("span", {}, photo.reasons.join(", "))] : []));
+    ...(photo.reasons.length ? [el("span", {}, photo.reasons.join(", "))] : []),
+    el("button", { class: "link push", "data-keys": true, title: "이 사진의 원본을 내려받습니다", onclick: () => download(`photos/${photo.id}/download`) }, "다운로드"));
   c.actions.replaceChildren(
     el("button", { class: `keep-toggle ${kept ? "keep" : ""}`, "aria-pressed": String(kept),
       onclick: () => setKeep(group, [photo.id], !kept) }, kept ? "남김" : "버림", hint("Space")),
+    el("button", { class: `star-toggle ${photo.favorite ? "on" : ""}`, "data-keys": true, "aria-label": "즐겨찾기", "aria-pressed": String(photo.favorite),
+      onclick: guard(() => starPhoto(group, photo)) }, star(photo.favorite), el("span", { class: "word" }, " 즐겨찾기"), hint("S")),
     el("button", { class: "danger", onclick: () => setKeep(group, ids, false) }, "전부 버림", hint("D")),
     el("button", { onclick: () => setKeep(group, ids, true) }, "전부 남김", hint("E")),
     el("button", { class: "primary push", onclick: guard(() => resolve([group])) },
@@ -816,6 +875,7 @@ const tally = (groups, sign) => {
     month.remaining = Math.max(0, month.remaining + sign);
     month.done = Math.max(0, month.done - sign);
   }
+  clean.favorites += sign * groups.flatMap((g) => g.items.filter((p) => p.favorite && !g.keeps.get(p.id))).length;
   clean.removable += sign * drops.length;
   clean.bytes += sign * drops.reduce((sum, p) => sum + p.size, 0);
 };
@@ -907,12 +967,13 @@ function guardKeys(event) {
     d: () => setKeep(group, group.items.map((p) => p.id), false),
     e: () => setKeep(group, group.items.map((p) => p.id), true),
     " ": () => setKeep(group, [group.items[index].id], !group.keeps.get(group.items[index].id)),
+    s: () => !event.repeat && starPhoto(group, group.items[index]),
     f: () => !event.repeat && resolve(event.shiftKey ? [...reviewed.values()] : [group]),
     z: () => !event.repeat && undo(),
     Enter: () => {},  // 사진을 누른 뒤의 Enter가 그 버튼을 다시 누르지 않게 막기만 한다
   };
   // 한글 입력 상태에서도 같은 자리의 키로 동작한다
-  const key = { KeyZ: "z", KeyE: "e", KeyD: "d", KeyF: "f" }[event.code] ?? event.key;
+  const key = { KeyZ: "z", KeyE: "e", KeyD: "d", KeyF: "f", KeyS: "s" }[event.code] ?? event.key;
   if (!actions[key] || (mod && key !== "z") || clean.busy) return;
   event.preventDefault();
   guard(async () => actions[key]())();
@@ -953,6 +1014,14 @@ function openViewer(photo) {
   const media = photo.kind === "video" ? el("video", { src, controls: true, autoplay: true }) : el("img", { src, alt: fileName(photo) });
   media.addEventListener("error", () => media.replaceWith(el("p", {}, "브라우저에서 이 파일을 열 수 없습니다.")));
   const move = (step) => photos[index + step] && openViewer(photos[index + step]);
+  const favorite = el("button", { onclick: guard(() => toggleFavorite(photo, paintFavorite)) });
+  const paintFavorite = () => {
+    favorite.className = `star-toggle ${photo.favorite ? "on" : ""}`;
+    favorite.setAttribute("aria-pressed", String(photo.favorite));
+    favorite.replaceChildren(star(photo.favorite), " 즐겨찾기");
+    $(`.tile[data-id="${photo.id}"]`)?.classList.toggle("favorite", photo.favorite);
+  };
+  paintFavorite();
   const row = (label, value) => value ? [el("dt", {}, label), el("dd", {}, value)] : [];
   viewer.replaceChildren(
     el("div", { class: "stage" }, media),
@@ -961,6 +1030,8 @@ function openViewer(photo) {
         el("button", { onclick: () => move(-1), disabled: index <= 0 }, "이전"),
         el("button", { onclick: () => move(1), disabled: index >= photos.length - 1 }, "다음"),
         el("button", { onclick: () => viewer.close() }, "닫기")),
+      state.tab !== "trash" && el("div", { class: "row" }, favorite,
+        el("button", { onclick: () => download(`photos/${photo.id}/download`) }, "다운로드")),
       el("dl", {},
         row("촬영", photo.taken_at.replace("T", " ") + (DATE_SOURCE[photo.date_source] ?? "")),
         row("파일", photo.path), row("함께 관리되는 파일", photo.companions.join(", ")),
@@ -1010,7 +1081,7 @@ $("#picker-ok").onclick = guard(async () => {
 // ---------------------------------------------------------------- 스캔과 전체 화면
 
 function switchLibrary(id) {
-  Object.assign(state, { library: id, tag: null, uncertain: false, bucket: null, cleanMonth: null });
+  Object.assign(state, { library: id, tag: null, uncertain: false, favorite: false, bucket: null, cleanMonth: null });
   selected.clear();
   overrides.clear();
   reviewed.clear();
