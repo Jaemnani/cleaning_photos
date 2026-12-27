@@ -989,6 +989,14 @@ $("#remove-library").onclick = guard(async () => {
   await api(`libraries/${state.library}`, { method: "DELETE" });
   await render();
 });
+const paintTheme = () => $("#theme").setAttribute("aria-pressed", String(document.documentElement.dataset.theme === "dark"));
+$("#theme").onclick = () => {
+  const root = document.documentElement;
+  root.dataset.theme = root.dataset.theme === "dark" ? "light" : "dark";
+  localStorage.setItem("theme", root.dataset.theme);
+  paintTheme();
+};
+paintTheme();
 for (const button of document.querySelectorAll("#tabs button")) {
   button.onclick = () => { state.tab = button.dataset.tab; selected.clear(); render(); };
 }
