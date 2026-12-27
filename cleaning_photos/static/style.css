@@ -103,8 +103,13 @@ body.fit .bar { margin-bottom: 12px; }
 .detail .stage.keep { border-color: var(--keep); }
 .detail .stage img, .detail .stage video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
 .detail .caption { font-size: 13px; overflow-wrap: anywhere; }
-.detail .strip { display: flex; flex-shrink: 0; overflow-x: auto; }
-.detail .pick { flex: 0 0 96px; }
+.feed { position: relative; flex: 0 0 clamp(200px, 34%, 340px); overflow-y: auto; overflow-anchor: none; overscroll-behavior: contain; border-top: 1px solid var(--line); }
+.feed-end { height: 100%; }
+.row { padding: 8px 0 10px; opacity: .55; }
+.row.current { opacity: 1; }
+.row-head { display: flex; gap: 12px; justify-content: center; font-size: 13px; }
+.feed .strip { position: relative; display: flex; gap: 8px; padding: 6px calc(50% - 55px); border: 0; overflow-x: auto; overscroll-behavior-x: contain; scroll-snap-type: x mandatory; scrollbar-width: none; }
+.feed .pick { flex: 0 0 110px; scroll-snap-align: center; }
 .actions .push { margin-left: auto; }
 .actions button { padding: 9px 16px; }
 
@@ -145,10 +150,12 @@ dialog::backdrop { background: #000a; }
   #viewer .stage img, #viewer .stage video { max-height: 60vh; }
 }
 @media (max-width: 900px) {
-  body.fit, body.fit main { display: block; height: auto; }
+  body.fit .library { display: none; }
+  body.fit main { padding: 10px 12px; }
+  body.fit .bar { gap: 6px; font-size: 13px; }
+  .bar .push:empty { display: none; }
   .clean { grid-template-columns: minmax(0, 1fr); }
-  .detail { order: -1; }
-  .detail .stage { flex: none; height: 48vh; }
-  .list { overflow: visible; padding: 0; }
-  .day-head { position: static; }
+  .list { display: none; }
+  .actions { gap: 6px; }
+  .actions button { padding: 9px 10px; }
 }
