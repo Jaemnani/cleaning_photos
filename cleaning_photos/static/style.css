@@ -149,6 +149,11 @@ body.fit .bar { gap: 8px; }
 .actions { padding: 12px 18px; border-top: 1px solid var(--line); }
 .keep-toggle { background: var(--soft); font-weight: 600; }
 .pick.keep .mark, .keep-toggle.keep { background: var(--keep); border-color: var(--keep); color: var(--on-keep); }
+.seen { position: absolute; right: 8px; bottom: 9px; display: none; padding: 2px 9px; border-radius: 99px; font-size: 12px; box-shadow: var(--lift); }
+.strip.reviewed .seen { display: block; }
+kbd { margin-left: 8px; padding: 1px 5px; border: 1px solid; border-radius: 5px; font: 500 11px/1.4 system-ui, sans-serif; opacity: .55; }
+@media (max-width: 1300px) { .bar .saving { display: none; } }
+@media (hover: none), (max-width: 900px) { kbd { display: none; } }
 .detail { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
 .detail:focus { outline: none; }
 .detail-head strong { font-weight: 600; }

@@ -36,6 +36,7 @@ const state = {
 let photos = [];                 // 현재 화면에 보이는 사진 (크게 보기의 이전/다음 순서)
 const selected = new Set();
 const overrides = new Map();     // 정리 탭에서 추천과 다르게 고른 사진: id -> 남김 여부
+const reviewed = new Map();      // 검토만 하고 아직 적용하지 않은 묶음: 사진 id들 -> 묶음. 다른 달로 옮겨도 남는다
 let renderToken = 0;             // 늦게 도착한 이전 화면의 응답을 버리기 위한 번호
 let scanTimer = null;
 
@@ -282,10 +283,11 @@ async function renderClean(view, token) {
     head: el("div", { class: "detail-head" }), stage: el("div", { class: "stage" }),
     actions: el("div", { class: "actions" }),
     end: el("div", { class: "list-end" }),  // 마지막 묶음도 맨 위까지 올라올 수 있게 하는 여백
-    undo: el("button", { onclick: guard(undo), title: "Z" }, "되돌리기"),
+    undo: el("button", { onclick: guard(undo) }, "되돌리기", hint("Z")),
+    apply: el("button", { class: "primary", onclick: guard(() => resolve([...reviewed.values()])) }),
   };
   const option = (value, label, now) => el("option", { value, selected: String(now) === String(value) }, label);
-  const change = (key, read) => (event) => { state[key] = read(event.target); overrides.clear(); render(); };
+  const change = (key, read) => (event) => { state[key] = read(event.target); overrides.clear(); reviewed.clear(); render(); };
   const exact = el("input", { type: "checkbox", onchange: change("exactOnly", (t) => t.checked) });
   exact.checked = state.exactOnly;
   const remaining = sum(c.months, "remaining"), any = remaining + sum(c.months, "done") > 0;
@@ -299,7 +301,7 @@ async function renderClean(view, token) {
           state.cleanMonth = null;
           await render();
         }) }, label))),
-      c.undo,
+      c.apply, c.undo,
       el("details", { class: "settings" }, el("summary", {}, "설정"), el("div", {},
         el("label", {}, "비슷함 기준", el("select", { onchange: change("sensitivity", (t) => t.value) },
           option("strict", "엄격 (거의 같은 사진만)", state.sensitivity), option("normal", "보통", state.sensitivity),
@@ -311,7 +313,7 @@ async function renderClean(view, token) {
           await post(`libraries/${state.library}/reset-reviews`);
           await render();
         }) }, "검토한 묶음 다시 보기"),
-        el("p", { class: "muted" }, "단축키: ← → 사진, ↑ ↓ 묶음, Space 남김/버림, Enter 결정, Z 되돌리기"))),
+        el("p", { class: "muted" }, "단축키: ← → 사진, ↑ ↓ 묶음, Space 남김/버림, D 전부 버림, A 전부 남김, Enter 이 묶음 적용, Shift+Enter 검토한 묶음 모두 적용, Z 되돌리기"))),
       remaining > 0 && el("button", { onclick: guard(applyAll) }, "추천대로 모두 정리")),
     any && c.timeline.node || "",
     remaining ? el("div", { class: "clean" }, c.list, c.detail)
@@ -328,6 +330,15 @@ async function renderClean(view, token) {
   await jump(left.find((m) => m.month === state.cleanMonth) ?? left[0]);
   if (clean !== c || token !== renderToken) return;
   c.detail.focus();  // 방금 누른 버튼에 포커스가 남으면 Space, Enter가 그 버튼을 다시 누른다
+}
+
+const hint = (key) => el("kbd", { "aria-hidden": "true" }, key);
+const reviewKey = (group) => group.items.map((p) => p.id).sort((a, b) => a - b).join();
+/** 검토함은 남김/버림을 바꾸거나 ↓로 넘어간 묶음에만 붙는다. 스크롤로 지나친 것은 본 것으로 치지 않는다. */
+function setReviewed(group, on) {
+  if (on) reviewed.set(reviewKey(group), group); else reviewed.delete(reviewKey(group));
+  if (clean.groups.includes(group)) paintGroup(group);
+  paintSummary();
 }
 
 const openGroups = () => clean.groups.filter((g) => !g.done);
@@ -385,10 +396,10 @@ function mountMonth(groups, direction) {
 }
 
 /** 그 달의 첫 묶음으로 이동한다. 떨어진 달이면 목록을 그 달부터 새로 만든다. */
-async function jump(month) {
+async function jump(month, reload = false) {
   const c = clean, i = c.months.indexOf(month);
   c.target = null;
-  const loaded = openGroups().find((g) => monthOf(g) === month);
+  const loaded = !reload && openGroups().find((g) => monthOf(g) === month);
   if (loaded) return focusGroup(loaded);
   const epoch = ++c.epoch;
   c.loading = null;
@@ -555,13 +566,18 @@ function addGroup(group, anchor) {
   group.keeps = new Map(group.items.map((p) => [p.id, overrides.get(p.id) ?? p.keep]));
   group.tiles = group.items.map((photo, index) => pickTile(group, index));
   group.index = 0;
+  for (const [key, old] of reviewed) {
+    if (key === reviewKey(group)) reviewed.set(key, group);  // 다시 불러온 묶음으로 바꿔 끼운다
+    else if (old.items.some((p) => group.keeps.has(p.id))) reviewed.delete(key);  // 구성이 바뀌었으면 다시 검토한다
+  }
   group.head = day.head;
   // 스크롤 폭은 사진 수만큼 두고, 보이는 창은 sticky로 고정한 채 안쪽 줄(reel)만 직접 민다.
   // 그래서 줄이 끝까지 밀린 뒤에도 스크롤이 남아 선택 위치가 오른쪽으로 이동한다.
   group.reel = el("div", { class: "reel" }, group.tiles.map((t) => t.node));
   group.node = el("div", { class: "strip", style: `--step:${STEP}px;--extra:${(group.items.length - 1) * STEP}px` },
     el("div", { class: "track" }, group.items.map((_, i) => el("i", { class: "stop", style: `left:${i * STEP}px` })),
-      el("div", { class: "window" }, group.reel)));
+      el("div", { class: "window" }, group.reel,
+        el("button", { class: "seen", "data-keys": true, title: "누르면 검토한 묶음에서 뺍니다", onclick: () => setReviewed(group, false) }, "✓ 검토함"))));
   followStrip(group);
   day.groups.push(group);
   day.node.append(group.node);
@@ -586,6 +602,7 @@ function pickTile(group, index) {
 
 function setKeep(group, ids, keep) {
   for (const id of ids) { group.keeps.set(id, keep); overrides.set(id, keep); }
+  setReviewed(group, true);
   if (clean.current !== group) focusGroup(group, group.items.findIndex((p) => p.id === ids[0]));
   else { paintGroup(group); paintDetail(); }
 }
@@ -593,6 +610,7 @@ function setKeep(group, ids, keep) {
 function paintGroup(group) {
   const c = clean;
   group.node.classList.toggle("current", c.current === group);
+  group.node.classList.toggle("reviewed", reviewed.has(reviewKey(group)));
   group.node.hidden = Boolean(group.done);
   group.tiles.forEach((t, i) => t.paint(c.current === group && group.index === i));
   const day = c.days.get(group.day);
@@ -608,8 +626,12 @@ function paintSummary() {
     el("strong", {}, binLabel(all)),
     // 하나라도 남았으면 100%로 올림하지 않는다
     ` 묶음 ${number(total)}개 중 ${number(done)}개 완료 (${Math.floor(done / total * 100)}%)`,
-    c.removable ? el("span", { class: "muted saving" }, ` 추천대로 하면 ${number(c.removable)}장, ${bytes(c.bytes)} 감소`) : "",
+    // 적용 버튼이 나타날 때 줄이 밀리지 않게 자리를 내준다
+    c.removable && !reviewed.size ? el("span", { class: "muted saving" }, ` 추천대로 하면 ${number(c.removable)}장, ${bytes(c.bytes)} 감소`) : "",
   ] : []));
+  const drop = dropCount([...reviewed.values()]);
+  c.apply.hidden = !reviewed.size;
+  c.apply.replaceChildren(`검토한 ${number(reviewed.size)}묶음 적용`, el("span", { class: "saving" }, ` (${number(drop)}장 버리기)`), hint("⇧Enter"));
   c.undo.disabled = !undoStack.length;
 }
 
@@ -748,11 +770,11 @@ function paintDetail() {
     ...(photo.reasons.length ? [el("span", {}, photo.reasons.join(", "))] : []));
   c.actions.replaceChildren(
     el("button", { class: `keep-toggle ${kept ? "keep" : ""}`, "aria-pressed": String(kept),
-      onclick: () => setKeep(group, [photo.id], !kept) }, kept ? "남김" : "버림"),
-    el("button", { class: "danger", onclick: () => setKeep(group, ids, false) }, "전부 버림"),
-    el("button", { onclick: () => setKeep(group, ids, true) }, "전부 남김"),
+      onclick: () => setKeep(group, [photo.id], !kept) }, kept ? "남김" : "버림", hint("Space")),
+    el("button", { class: "danger", onclick: () => setKeep(group, ids, false) }, "전부 버림", hint("D")),
+    el("button", { onclick: () => setKeep(group, ids, true) }, "전부 남김", hint("A")),
     el("button", { class: "primary push", onclick: guard(() => resolve([group])) },
-      !drop ? `${keep}장 모두 남기고 다음` : !keep ? `${drop}장 모두 버리고 다음` : `${keep}장 남기고 ${drop}장 버리기`));
+      !drop ? `${keep}장 모두 남기고 다음` : !keep ? `${drop}장 모두 버리고 다음` : `${keep}장 남기고 ${drop}장 버리기`, hint("Enter")));
 }
 
 /** 다음(1)이나 이전(-1) 묶음으로. 끝까지 갔으면 건너뛴 첫 묶음으로 돌아온다. */
@@ -768,6 +790,7 @@ async function step(direction) {
   const next = seek();
   if (next) return focusGroup(next);
   if (direction < 0 && !c.current.done) return;
+  if (reviewed.size) toast(`끝까지 봤습니다. '검토한 ${number(reviewed.size)}묶음 적용'을 누르면 한꺼번에 정리합니다.`);
   const month = c.months.find((m) => m.remaining > 0);
   if (month) await jump(month);
   else await render();
@@ -794,15 +817,20 @@ async function resolve(groups) {
   try {
     const pick = (g, value) => [...g.keeps].filter(([, k]) => k === value).map(([id]) => id);
     const result = await post("groups/resolve", { groups: groups.map((g) => ({ keep: pick(g, true), trash: pick(g, false) })) });
-    undoStack.push({ token: c.token, groups, restore: result.done, unkeep: result.newly_kept, reviews: result.reviews });
+    const wasReviewed = groups.filter((g) => reviewed.delete(reviewKey(g)));
+    undoStack.push({ token: c.token, groups, reviewed: wasReviewed, restore: result.done, unkeep: result.newly_kept, reviews: result.reviews });
     for (const id of groups.flatMap((g) => [...g.keeps.keys()])) overrides.delete(id);
     if (clean !== c || c.token !== renderToken) return;
     if (result.errors.length) { report(result, "휴지통으로 옮겼습니다"); return await render(); }
-    for (const g of groups) { g.done = true; paintGroup(g); }
+    for (const g of groups) {
+      g.done = true;
+      if (c.groups.includes(g)) paintGroup(g);
+    }
     tally(groups, -1);
     paintSummary();
     paintTimeline();
     if (c.current.done) await step(1);
+    else focusGroup(c.current);
     c.detail.focus();
   } finally { c.busy = false; }
 }
@@ -821,13 +849,14 @@ async function undo() {
     for (const g of last.groups) {
       g.done = false;
       for (const [id, keep] of g.keeps) overrides.set(id, keep);
-      if (here) paintGroup(g);
+      if (last.reviewed.includes(g)) reviewed.set(reviewKey(g), g);
     }
+    if (here) last.groups.forEach(paintGroup);
     tally(last.groups, 1);
     paintSummary();
     paintTimeline();
     if (here) focusGroup(last.groups[0]);
-    else await jump(monthOf(last.groups[0]));
+    else await jump(monthOf(last.groups[0]), true);
     c.detail.focus();
   } finally { c.busy = false; }
 }
@@ -842,11 +871,14 @@ async function applyAll() {
     undoStack.push({ restore: result.done, unkeep: result.newly_kept, reviews: result.reviews });
     report(result, "휴지통으로 옮겼습니다");
     overrides.clear();
+    reviewed.clear();
     await render();
   } finally { c.busy = false; }
 }
 
 document.addEventListener("keydown", guardKeys);
+// 검토한 내용은 이 화면에만 있으므로, 적용하지 않고 닫으려 하면 브라우저가 한 번 묻게 한다
+addEventListener("beforeunload", (event) => { if (reviewed.size) event.preventDefault(); });
 function guardKeys(event) {
   if (state.tab !== "clean" || !clean?.current || event.altKey || document.querySelector("dialog[open]")) return;
   const control = event.target.closest?.("button, input, select, summary, video");
@@ -857,12 +889,19 @@ function guardKeys(event) {
   const move = (by) => group.items[index + by] && focusGroup(group, index + by);
   const actions = {
     ArrowLeft: () => move(-1), ArrowRight: () => move(1),
-    ArrowUp: () => step(-1), ArrowDown: () => step(1),
+    ArrowUp: () => step(-1),
+    ArrowDown: () => {
+      if (!event.repeat) setReviewed(group, true);  // 꾹 눌러 훑고 지나간 묶음은 세지 않는다
+      return step(1);
+    },
+    d: () => setKeep(group, group.items.map((p) => p.id), false),
+    a: () => setKeep(group, group.items.map((p) => p.id), true),
     " ": () => setKeep(group, [group.items[index].id], !group.keeps.get(group.items[index].id)),
-    Enter: () => !event.repeat && resolve([group]),
+    Enter: () => !event.repeat && resolve(event.shiftKey ? [...reviewed.values()] : [group]),
     z: () => !event.repeat && undo(),
   };
-  const key = event.key === "ㅋ" || event.code === "KeyZ" ? "z" : event.key;
+  // 한글 입력 상태에서도 같은 자리의 키로 동작한다
+  const key = { KeyZ: "z", KeyA: "a", KeyD: "d" }[event.code] ?? event.key;
   if (!actions[key] || (mod && key !== "z") || clean.busy) return;
   event.preventDefault();
   guard(async () => actions[key]())();
@@ -963,6 +1002,7 @@ function switchLibrary(id) {
   Object.assign(state, { library: id, tag: null, uncertain: false, bucket: null, cleanMonth: null });
   selected.clear();
   overrides.clear();
+  reviewed.clear();
   undoStack.length = 0;
 }
 async function loadLibraries() {
