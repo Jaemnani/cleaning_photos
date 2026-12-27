@@ -313,7 +313,7 @@ async function renderClean(view, token) {
           await post(`libraries/${state.library}/reset-reviews`);
           await render();
         }) }, "검토한 묶음 다시 보기"),
-        el("p", { class: "muted" }, "단축키: ← → 사진, ↑ ↓ 묶음, Space 남김/버림, D 전부 버림, A 전부 남김, Enter 이 묶음 적용, Shift+Enter 검토한 묶음 모두 적용, Z 되돌리기"))),
+        el("p", { class: "muted" }, "단축키: ← → 사진, ↑ ↓ 묶음, Space 남김/버림, E 전부 남김, D 전부 버림, F 이 묶음 적용, Shift+F 검토한 묶음 모두 적용, Z 되돌리기"))),
       remaining > 0 && el("button", { onclick: guard(applyAll) }, "추천대로 모두 정리")),
     any && c.timeline.node || "",
     remaining ? el("div", { class: "clean" }, c.list, c.detail)
@@ -631,7 +631,7 @@ function paintSummary() {
   ] : []));
   const drop = dropCount([...reviewed.values()]);
   c.apply.hidden = !reviewed.size;
-  c.apply.replaceChildren(`검토한 ${number(reviewed.size)}묶음 적용`, el("span", { class: "saving" }, ` (${number(drop)}장 버리기)`), hint("⇧Enter"));
+  c.apply.replaceChildren(`검토한 ${number(reviewed.size)}묶음 적용`, el("span", { class: "saving" }, ` (${number(drop)}장 버리기)`), hint("⇧F"));
   c.undo.disabled = !undoStack.length;
 }
 
@@ -772,9 +772,9 @@ function paintDetail() {
     el("button", { class: `keep-toggle ${kept ? "keep" : ""}`, "aria-pressed": String(kept),
       onclick: () => setKeep(group, [photo.id], !kept) }, kept ? "남김" : "버림", hint("Space")),
     el("button", { class: "danger", onclick: () => setKeep(group, ids, false) }, "전부 버림", hint("D")),
-    el("button", { onclick: () => setKeep(group, ids, true) }, "전부 남김", hint("A")),
+    el("button", { onclick: () => setKeep(group, ids, true) }, "전부 남김", hint("E")),
     el("button", { class: "primary push", onclick: guard(() => resolve([group])) },
-      !drop ? `${keep}장 모두 남기고 다음` : !keep ? `${drop}장 모두 버리고 다음` : `${keep}장 남기고 ${drop}장 버리기`, hint("Enter")));
+      !drop ? `${keep}장 모두 남기고 다음` : !keep ? `${drop}장 모두 버리고 다음` : `${keep}장 남기고 ${drop}장 버리기`, hint("F")));
 }
 
 /** 다음(1)이나 이전(-1) 묶음으로. 끝까지 갔으면 건너뛴 첫 묶음으로 돌아온다. */
@@ -895,13 +895,14 @@ function guardKeys(event) {
       return step(1);
     },
     d: () => setKeep(group, group.items.map((p) => p.id), false),
-    a: () => setKeep(group, group.items.map((p) => p.id), true),
+    e: () => setKeep(group, group.items.map((p) => p.id), true),
     " ": () => setKeep(group, [group.items[index].id], !group.keeps.get(group.items[index].id)),
-    Enter: () => !event.repeat && resolve(event.shiftKey ? [...reviewed.values()] : [group]),
+    f: () => !event.repeat && resolve(event.shiftKey ? [...reviewed.values()] : [group]),
     z: () => !event.repeat && undo(),
+    Enter: () => {},  // 사진을 누른 뒤의 Enter가 그 버튼을 다시 누르지 않게 막기만 한다
   };
   // 한글 입력 상태에서도 같은 자리의 키로 동작한다
-  const key = { KeyZ: "z", KeyA: "a", KeyD: "d" }[event.code] ?? event.key;
+  const key = { KeyZ: "z", KeyE: "e", KeyD: "d", KeyF: "f" }[event.code] ?? event.key;
   if (!actions[key] || (mod && key !== "z") || clean.busy) return;
   event.preventDefault();
   guard(async () => actions[key]())();
