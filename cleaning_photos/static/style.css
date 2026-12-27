@@ -109,14 +109,17 @@ body.fit .bar { gap: 8px; }
 .key.done, .tl-bin i { background: var(--accent); }
 .tl-plot { position: relative; margin-top: 8px; cursor: pointer; touch-action: manipulation; }
 .tl-bars { display: flex; height: 44px; border-bottom: 1px solid var(--line); }
-.tl-bin { flex: 1; min-width: 0; display: flex; align-items: flex-end; padding: 0 min(1.5px, 12%); border-radius: 5px; }
-.tl-bin > div { flex: 1; display: flex; align-items: flex-end; overflow: hidden; border-radius: 4px; background: var(--todo); }
+.tl-bin { flex: 1; min-width: 0; display: flex; align-items: flex-end; justify-content: center; padding: 0 min(1.5px, 12%); border-radius: 5px; }
+.tl-bin > div { flex: 1; max-width: 48px; display: flex; align-items: flex-end; overflow: hidden; border-radius: 4px; background: var(--todo); }
 .tl-bin i { width: 100%; }
 .tl-bin:hover { background: var(--soft); }
 .tl-bin.now { background: var(--soft); box-shadow: 0 3px 0 var(--text); border-radius: 5px 5px 0 0; }
 .tl-bin.now > div { background: var(--todo-now); }
 .tl-years { position: relative; height: 18px; margin-top: 4px; font-size: 12px; color: var(--muted); }
-.tl-years span { position: absolute; }
+.tl-years span { position: absolute; white-space: nowrap; }
+.tl-years .mid { transform: translateX(-50%); }
+.tl-gap { flex: none; width: 32px; align-self: center; color: var(--muted); text-align: center; cursor: default; }
+.strays button { margin-left: 6px; padding: 0 8px; border-radius: 99px; font-size: 12px; }
 .tl-tip { position: absolute; bottom: 100%; z-index: 3; transform: translateX(-50%); padding: 3px 9px; border-radius: 6px; background: var(--text); color: var(--bg); font-size: 13px; white-space: nowrap; pointer-events: none; }
 
 .clean { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(300px, 34%) minmax(0, 1fr); gap: 14px; }

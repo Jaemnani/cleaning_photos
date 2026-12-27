@@ -262,6 +262,7 @@ async function renderClean(view, token) {
     token, query, groups: [], days: new Map(), current: null, busy: false,
     months: progress.months,     // 정리 순서대로 놓인 { month, remaining, done }
     order: progress.order, uncertain: progress.uncertain,
+    strays: progress.strays,     // 전체 기간에서 뺀, 몇 장만 동떨어진 달
     removable: progress.removable, bytes: progress.removable_bytes,
     lo: 0, hi: -1,               // 목록에 불러온 달의 범위
     epoch: 0,                    // 목록을 새로 만들 때마다 올려, 늦게 온 응답을 버린다
@@ -412,14 +413,19 @@ function buildTimeline(c) {
     el("div", { class: "tl-head" }, t.now,
       el("span", { class: "muted" }, el("i", { class: "key done" }), "완료", el("i", { class: "key" }), "남음"),
       c.uncertain > 0 && el("span", { class: "muted", title: "촬영일 정보가 없어 파일 수정일을 썼습니다. 실제와 다른 달에 있을 수 있습니다." },
-        `날짜가 불확실한 사진 ${number(c.uncertain)}장`)), plot);
+        `날짜가 불확실한 사진 ${number(c.uncertain)}장`),
+      c.strays.length > 0 && el("span", { class: "muted strays", title: "카메라 시계가 맞지 않았을 수 있어 전체 기간에서 뺐습니다. 달을 누르면 사진을 볼 수 있습니다." },
+        `동떨어진 날짜 ${number(sum(c.strays, "photos"))}장`,
+        c.strays.slice(0, 3).map(({ month }) => el("button", { onclick: () => {
+          Object.assign(state, { tab: "browse", period: "month", bucket: month, tag: null });
+          selected.clear();
+          render();
+        } }, monthLabel(month))),
+        c.strays.length > 3 && `외 ${c.strays.length - 3}개월`)), plot);
 
-  const binAt = (event) => {
-    const box = t.bars.getBoundingClientRect();
-    return t.bins[Math.max(0, Math.min(t.bins.length - 1, Math.floor((event.clientX - box.left) / box.width * t.bins.length)))];
-  };
+  const binAt = ({ clientX }) => t.bins.findLast((b) => b.node.getBoundingClientRect().left <= clientX) ?? t.bins[0];
   plot.addEventListener("click", guard(async (event) => {
-    if (c.busy) return;
+    if (c.busy || event.target.closest(".tl-gap")) return;
     const { months } = binAt(event);
     const month = c.months.find((m) => months.includes(m) && m.remaining > 0);
     if (month) await jump(month);
@@ -428,7 +434,7 @@ function buildTimeline(c) {
   plot.addEventListener("pointermove", (event) => {
     if (event.pointerType === "touch") return;
     t.tip.hidden = false;
-    t.tip.textContent = binStatus(binAt(event).months);
+    t.tip.textContent = event.target.closest(".tl-gap") ? "사진이 없는 기간" : binStatus(binAt(event).months);
     const width = plot.clientWidth, half = t.tip.offsetWidth / 2;
     t.tip.style.left = `${Math.max(half, Math.min(width - half, event.clientX - plot.getBoundingClientRect().left))}px`;
   });
@@ -467,34 +473,44 @@ function buildTimeline(c) {
 
 const chronological = (c) => c.order === "asc" ? c.months : [...c.months].reverse();
 
-/** 막대가 누를 수 있는 너비보다 얇아지면 3개월, 6개월, 1년… 단위로 묶는다. */
+/** 막대가 누를 수 있는 너비보다 얇아지면 3개월, 6개월, 1년… 단위로 묶는다. 서버가 뺀 긴 빈 구간은 ⋯로 끊는다. */
 function drawTimeline() {
   const c = clean, t = c.timeline, months = chronological(c);
-  const width = t.bars.clientWidth, least = matchMedia("(max-width: 900px)").matches ? 12 : 5;
+  const index = (m) => +m.month.slice(0, 4) * 12 + +m.month.slice(5) - 1;
+  const broken = (i) => i > 0 && index(months[i]) - index(months[i - 1]) > 1;
+  const width = t.bars.clientWidth - 32 * months.filter((_, i) => broken(i)).length;
+  const least = matchMedia("(max-width: 900px)").matches ? 12 : 5;
   const size = [1, 3, 6, 12, 24, 60].find((n) => width / (Math.ceil(months.length / n) + 1) >= least) ?? 120;
   // 묶을 때는 1월, 4월처럼 달력에 맞춰 끊는다
-  const slot = (m) => Math.floor((+m.month.slice(0, 4) * 12 + +m.month.slice(5) - 1) / size);
+  const slot = (m) => Math.floor(index(m) / size);
   t.bins = [];
-  for (const m of months) {
-    if (t.bins.at(-1)?.slot !== slot(m)) t.bins.push({ slot: slot(m), months: [] });
+  months.forEach((m, i) => {
+    if (broken(i) || t.bins.at(-1)?.slot !== slot(m)) t.bins.push({ slot: slot(m), months: [], gap: broken(i) });
     t.bins.at(-1).months.push(m);
-  }
+  });
+  t.bars.replaceChildren(...t.bins.flatMap((bin) => {
+    bin.fill = el("i");
+    bin.bar = el("div", {}, bin.fill);
+    bin.node = el("div", { class: "tl-bin" }, bin.bar);
+    return bin.gap ? [el("div", { class: "tl-gap" }, "⋯"), bin.node] : [bin.node];
+  }));
+
+  // 자리가 넉넉하면 달마다, 아니면 해가 바뀌는 곳에만 이름을 단다
+  const left = t.bars.getBoundingClientRect().left, monthly = size === 1 && width / t.bins.length >= 46;
   const labels = [];
   let last = -Infinity;
-  t.bins.forEach(({ months: [first] }, i) => {
-    const x = i / t.bins.length * width, year = first.month.slice(0, 4);
-    const starts = !i || t.bins[i - 1].months[0].month.slice(0, 4) !== year;
-    if (starts && x - last >= 44 && width - x >= 32) {
-      labels.push(el("span", { style: `left:${i / t.bins.length * 100}%` }, year));
+  t.bins.forEach(({ node, gap, months: [first] }, i) => {
+    const box = node.getBoundingClientRect(), x = box.left - left, year = first.month.slice(0, 4);
+    const starts = !i || gap || t.bins[i - 1].months[0].month.slice(0, 4) !== year;
+    if (monthly) {
+      labels.push(el("span", { class: "mid", style: `left:${x + box.width / 2}px` },
+        starts ? `${year}.${+first.month.slice(5)}` : `${+first.month.slice(5)}월`));
+    } else if (starts && x - last >= (gap ? 32 : 44) && t.bars.clientWidth - x >= 32) {
+      labels.push(el("span", { style: `left:${x}px` }, year));
       last = x;
     }
   });
   t.years.replaceChildren(...labels);
-  t.bars.replaceChildren(...t.bins.map((bin) => {
-    bin.fill = el("i");
-    bin.bar = el("div", {}, bin.fill);
-    return bin.node = el("div", { class: "tl-bin" }, bin.bar);
-  }));
   paintTimeline();
 }
 function paintTimeline() {
@@ -582,7 +598,7 @@ function paintSummary() {
   const c = clean;
   const all = chronological(c), done = sum(all, "done"), total = done + sum(all, "remaining");
   c.summary.replaceChildren(...(total ? [
-    el("strong", {}, `${monthLabel(all[0].month)} ~ ${monthLabel(all.at(-1).month)}`),
+    el("strong", {}, binLabel(all)),
     // 하나라도 남았으면 100%로 올림하지 않는다
     ` 묶음 ${number(total)}개 중 ${number(done)}개 완료 (${Math.floor(done / total * 100)}%)`,
     c.removable ? el("span", { class: "muted saving" }, ` 추천대로 하면 ${number(c.removable)}장, ${bytes(c.bytes)} 감소`) : "",

@@ -201,6 +201,25 @@ def test_progress_covers_whole_period_and_survives_undo(app, root):
     assert app.groups()["groups"][0]["day"] == "2024-08-01"
 
 
+def test_stray_dates_do_not_stretch_the_period(app, root):
+    for i in range(60):
+        save(root / f"n{i}.png", scene(i, (60, 45)))
+        when = datetime(2024, 5 + i % 2, 1 + i % 28).timestamp()
+        os.utime(root / f"n{i}.png", (when, when))
+    save(root / "reset.jpg", scene(99), "2000:01:01 00:03:00")
+    app.scan()
+    result = app.get("progress", library_id=app.lib)
+    assert [m["month"] for m in result["months"]] == ["2024-05", "2024-06"]
+    assert result["strays"] == [{"month": "2000-01", "photos": 1}]
+
+    # 정리할 묶음이 있는 달은 오래됐어도 남기고, 사이의 빈 구간만 뺀다
+    save(root / "reset2.jpg", scene(99), "2000:01:01 00:03:01", quality=60)
+    app.scan()
+    result = app.get("progress", library_id=app.lib)
+    assert [m["month"] for m in result["months"]] == ["2000-01", "2024-05", "2024-06"]
+    assert result["strays"] == []
+
+
 def test_failed_group_is_not_counted_as_done(app, root):
     burst(root)
     app.scan()

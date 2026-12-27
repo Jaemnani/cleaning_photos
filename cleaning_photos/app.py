@@ -23,6 +23,8 @@ from .grouping import build_groups
 from .scanner import Scanner
 
 STATIC = Path(__file__).parent / "static"
+LONG_GAP = 12        # 이만큼(개월) 넘게 사진이 없으면 타임라인을 끊는다
+STRAY_SHARE = 0.02   # 끊어진 구간의 사진이 전체의 이 비율보다 적으면 날짜가 잘못된 것으로 의심한다
 BROWSER_IMAGES = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".avif"}
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "[::1]"}
 PERIOD_SQL = {
@@ -328,29 +330,48 @@ def create_app(data_dir: Path, password: str | None = None,
     @app.get("/api/progress")
     def progress(library_id: int, sensitivity: Sensitivity = "normal",
                  keep: int = Query(1, ge=1, le=10), exact_only: bool = False):
-        """색인된 모든 사진의 기간을 달로 나눠, 달마다 끝낸 묶음과 남은 묶음을 센다."""
+        """색인된 모든 사진의 기간을 달로 나눠, 달마다 끝낸 묶음과 남은 묶음을 센다.
+
+        오래 비어 있는 구간은 months에서 빠진다. 카메라 시계가 초기화된 사진처럼 묶음 없이
+        몇 장만 동떨어진 달은 전체 기간을 늘려 놓으므로 strays로 따로 알린다."""
         with db.connect() as con:
             found = build_groups(con, library_id, sensitivity, keep, exact_only)
             done = Counter({r["month"]: r["n"] for r in con.execute(
                 "SELECT substr(day, 1, 7) AS month, COUNT(*) AS n FROM reviews "
                 "WHERE library_id = ? GROUP BY month", (library_id,))})
-            span = con.execute(
-                "SELECT MIN(taken_at) AS first, MAX(taken_at) AS last, "
-                "COALESCE(SUM(date_source = 'mtime'), 0) AS uncertain FROM photos "
-                "WHERE library_id = ? AND status = 'active'", (library_id,)).fetchone()
+            photos = {r["month"]: r["n"] for r in con.execute(
+                "SELECT substr(taken_at, 1, 7) AS month, COUNT(*) AS n FROM photos "
+                "WHERE library_id = ? AND status = 'active' GROUP BY month", (library_id,))}
+            uncertain = con.execute(
+                "SELECT COUNT(*) FROM photos WHERE library_id = ? AND status = 'active' "
+                "AND date_source = 'mtime'", (library_id,)).fetchone()[0]
             order = clean_order(con)
         remaining = Counter(g["day"][:7] for g in found)
-        edges = [*done, *remaining, *(span[k][:7] for k in ("first", "last") if span[k])]
-        months = []
-        if edges:
-            (y, m), end = map(int, min(edges).split("-")), max(edges)
-            while (month := f"{y:04d}-{m:02d}") <= end:
-                months.append({"month": month, "remaining": remaining[month], "done": done[month]})
-                y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+        spans: list[list[int]] = []  # 달을 0년 1월부터 센 번호로 바꿔, 가까운 달끼리 모은다
+        for month in sorted({*photos, *done, *remaining}):
+            index = int(month[:4]) * 12 + int(month[5:]) - 1
+            if spans and index - spans[-1][-1] <= LONG_GAP:
+                spans[-1].append(index)
+            else:
+                spans.append([index])
+        months, strays = [], []
+        few = sum(photos.values()) * STRAY_SHARE
+        for span in spans:
+            rows = [{"month": m, "photos": photos.get(m, 0), "remaining": remaining[m],
+                     "done": done[m]}
+                    for i in range(span[0], span[-1] + 1)
+                    for m in [f"{i // 12:04d}-{i % 12 + 1:02d}"]]
+            if (any(r["remaining"] or r["done"] for r in rows)
+                    or sum(r["photos"] for r in rows) >= few):
+                months += rows
+            else:
+                strays += [{"month": r["month"], "photos": r["photos"]}
+                           for r in rows if r["photos"]]
         if order == "desc":
             months.reverse()
         drop = [i["row"]["size"] for g in found for i in g["items"] if not i["keep"]]
-        return {"order": order, "months": months, "uncertain": span["uncertain"],
+        return {"order": order, "months": months, "strays": strays,
+                "uncertain": uncertain,
                 "removable": len(drop), "removable_bytes": sum(drop)}
 
     @app.get("/api/groups")
