@@ -30,7 +30,7 @@ const post = (path, body) => api(path, { method: "POST", body: body ?? {} });
 
 const state = {
   libraries: [], library: null, tab: "browse",
-  period: "month", bucket: null, tag: null,
+  period: "month", bucket: null, tag: null, uncertain: false,
   sensitivity: "normal", keep: 1, exactOnly: false,
 };
 let photos = [];                 // 현재 화면에 보이는 사진 (크게 보기의 이전/다음 순서)
@@ -163,10 +163,17 @@ function renderSelection() {
 
 // ---------------------------------------------------------------- 둘러보기
 
+/** 조건 하나로 둘러보기를 연다. bucket은 달(YYYY-MM)이다. */
+function browse({ tag = null, uncertain = false, bucket = null }) {
+  Object.assign(state, { tab: "browse", tag, uncertain, bucket }, bucket && { period: "month" });
+  selected.clear();
+  render();
+}
+
 async function renderBrowse(view, token) {
   const library_id = state.library;
   const [periods, tags] = await Promise.all([
-    api("periods", { library_id, period: state.period, tag: state.tag }),
+    api("periods", { library_id, period: state.period, tag: state.tag, uncertain: state.uncertain }),
     api("tags", { library_id }),
   ]);
   if (token !== renderToken) return;
@@ -175,11 +182,13 @@ async function renderBrowse(view, token) {
   const item = (label, count, current, change) => el("button",
     { class: "item", "aria-current": current && "true", onclick: go(change), title: label },
     el("span", {}, label), el("span", {}, number(count)));
+  const library = state.libraries.find((l) => l.id === library_id);
   const total = periods.reduce((sum, p) => sum + p.count, 0);
   const side = el("aside", { class: "side" },
     el("h3", {}, "주제"),
-    item("모든 주제", state.libraries.find((l) => l.id === library_id).photos, !state.tag, { tag: null, bucket: null }),
-    tags.map((t) => item(t.name, t.count, state.tag === t.name, { tag: t.name, bucket: null })),
+    item("모든 주제", library.photos, !state.tag && !state.uncertain, { tag: null, uncertain: false, bucket: null }),
+    library.uncertain > 0 && item("날짜가 불확실한 사진", library.uncertain, state.uncertain, { tag: null, uncertain: true, bucket: null }),
+    tags.map((t) => item(t.name, t.count, state.tag === t.name, { tag: t.name, uncertain: false, bucket: null })),
     el("h3", {}, "기간"),
     el("div", { class: "segmented" }, [["day", "일"], ["week", "주"], ["month", "월"]].map(([value, label]) =>
       el("button", { "aria-pressed": String(state.period === value), onclick: go({ period: value, bucket: null }) }, label))),
@@ -195,6 +204,8 @@ async function renderBrowse(view, token) {
     content.append(el("p", { class: "muted none" }, "표시할 사진이 없습니다. 폴더에 사진을 추가했다면 다시 스캔하세요."));
     return;
   }
+  if (state.uncertain) content.append(el("p", { class: "muted none" },
+    "촬영일 정보가 없어 파일 수정일로 분류한 사진입니다. 실제로 찍은 날과 다를 수 있습니다. 사진을 누르면 파일명을 볼 수 있습니다."));
   const counts = new Map(periods.map((p) => [p.bucket, p.count]));
   let grid = null, current = null, loading = false, finished = false;
   async function more() {
@@ -203,7 +214,7 @@ async function renderBrowse(view, token) {
     try {
       const last = photos.at(-1);
       const page = await api("photos", {
-        library_id, period: state.period, bucket: state.bucket, tag: state.tag,
+        library_id, period: state.period, bucket: state.bucket, tag: state.tag, uncertain: state.uncertain,
         before: last?.taken_at, before_id: last?.id, limit: 200,
       });
       if (token !== renderToken) { finished = true; return; }
@@ -226,7 +237,7 @@ async function renderBrowse(view, token) {
     const ids = [];
     let last = null;
     for (;;) {
-      const page = await api("photos", { library_id, period: state.period, bucket, tag: state.tag,
+      const page = await api("photos", { library_id, period: state.period, bucket, tag: state.tag, uncertain: state.uncertain,
         before: last?.taken_at, before_id: last?.id, limit: 1000 });
       ids.push(...page.map((p) => p.id));
       last = page.at(-1);
@@ -412,15 +423,11 @@ function buildTimeline(c) {
   t.node = el("section", { class: "timeline" },
     el("div", { class: "tl-head" }, t.now,
       el("span", { class: "muted" }, el("i", { class: "key done" }), "완료", el("i", { class: "key" }), "남음"),
-      c.uncertain > 0 && el("span", { class: "muted", title: "촬영일 정보가 없어 파일 수정일을 썼습니다. 실제와 다른 달에 있을 수 있습니다." },
-        `날짜가 불확실한 사진 ${number(c.uncertain)}장`),
+      c.uncertain > 0 && el("button", { class: "link", title: "촬영일 정보가 없어 파일 수정일을 썼습니다. 실제와 다른 달에 있을 수 있습니다. 누르면 사진을 볼 수 있습니다.",
+        onclick: () => browse({ uncertain: true }) }, `날짜가 불확실한 사진 ${number(c.uncertain)}장`),
       c.strays.length > 0 && el("span", { class: "muted strays", title: "카메라 시계가 맞지 않았을 수 있어 전체 기간에서 뺐습니다. 달을 누르면 사진을 볼 수 있습니다." },
         `동떨어진 날짜 ${number(sum(c.strays, "photos"))}장`,
-        c.strays.slice(0, 3).map(({ month }) => el("button", { onclick: () => {
-          Object.assign(state, { tab: "browse", period: "month", bucket: month, tag: null });
-          selected.clear();
-          render();
-        } }, monthLabel(month))),
+        c.strays.slice(0, 3).map(({ month }) => el("button", { onclick: () => browse({ bucket: month }) }, monthLabel(month))),
         c.strays.length > 3 && `외 ${c.strays.length - 3}개월`)), plot);
 
   const binAt = ({ clientX }) => t.bins.findLast((b) => b.node.getBoundingClientRect().left <= clientX) ?? t.bins[0];
@@ -912,9 +919,7 @@ function openViewer(photo) {
         photo.tags.length ? [el("dt", {}, "태그"), el("dd", { class: "chips" }, photo.tags.map((t) =>
           el("button", { class: "chip", onclick: () => {
             viewer.close();
-            Object.assign(state, { tab: "browse", tag: t, bucket: null });
-            selected.clear();
-            render();
+            browse({ tag: t });
           } }, t)))] : [])));
   viewer.onkeydown = (event) => {
     if (event.target.tagName === "VIDEO") return;
@@ -955,7 +960,7 @@ $("#picker-ok").onclick = guard(async () => {
 // ---------------------------------------------------------------- 스캔과 전체 화면
 
 function switchLibrary(id) {
-  Object.assign(state, { library: id, tag: null, bucket: null, cleanMonth: null });
+  Object.assign(state, { library: id, tag: null, uncertain: false, bucket: null, cleanMonth: null });
   selected.clear();
   overrides.clear();
   undoStack.length = 0;

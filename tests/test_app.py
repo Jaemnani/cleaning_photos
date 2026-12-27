@@ -220,6 +220,18 @@ def test_stray_dates_do_not_stretch_the_period(app, root):
     assert result["strays"] == []
 
 
+def test_uncertain_dates_can_be_listed(app, root):
+    save(root / "exif.jpg", scene(1), "2024:05:01 10:00:00")
+    save(root / "20240502_100000.jpg", scene(2))
+    save(root / "nodate.jpg", scene(3))
+    app.scan()
+    assert app.get("libraries")[0]["uncertain"] == 1
+    query = {"library_id": app.lib, "uncertain": True}
+    assert [p["path"] for p in app.get("photos", **query)] == ["nodate.jpg"]
+    assert sum(p["count"] for p in app.get("periods", **query)) == 1
+    assert len(app.get("photos", library_id=app.lib)) == 3
+
+
 def test_failed_group_is_not_counted_as_done(app, root):
     burst(root)
     app.scan()

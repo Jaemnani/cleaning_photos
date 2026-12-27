@@ -74,6 +74,7 @@ main { padding: 16px 24px; }
 .side .segmented button { flex: 1; padding: 5px 8px; }
 
 .section-head { display: flex; gap: 10px; align-items: center; margin: 22px -18px 12px; padding: 8px 18px; background: var(--soft); border-block: 1px solid var(--line); }
+.none + .section-head { margin-top: 14px; }
 .section-head:first-child { margin-top: 0; border-top: 0; border-radius: 13px 13px 0 0; }
 .section-head button { padding: 0 6px; font-size: 13px; }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 6px; }
@@ -119,6 +120,7 @@ body.fit .bar { gap: 8px; }
 .tl-years span { position: absolute; white-space: nowrap; }
 .tl-years .mid { transform: translateX(-50%); }
 .tl-gap { flex: none; width: 32px; align-self: center; color: var(--muted); text-align: center; cursor: default; }
+.tl-head .link { padding: 0 8px; border-radius: 99px; font-size: 13px; }
 .strays button { margin-left: 6px; padding: 0 8px; border-radius: 99px; font-size: 12px; }
 .tl-tip { position: absolute; bottom: 100%; z-index: 3; transform: translateX(-50%); padding: 3px 9px; border-radius: 6px; background: var(--text); color: var(--bg); font-size: 13px; white-space: nowrap; pointer-events: none; }
 

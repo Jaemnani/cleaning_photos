@@ -168,6 +168,7 @@ def create_app(data_dir: Path, password: str | None = None,
         with db.connect() as con:
             return [dict(r) for r in con.execute(
                 "SELECT l.*, COUNT(p.id) AS photos, COALESCE(SUM(p.size), 0) AS size, "
+                "COALESCE(SUM(p.date_source = 'mtime'), 0) AS uncertain, "
                 "COUNT(p.error) AS errors FROM libraries l LEFT JOIN photos p "
                 "ON p.library_id = l.id AND p.status = 'active' GROUP BY l.id ORDER BY l.path")]
 
@@ -217,20 +218,24 @@ def create_app(data_dir: Path, password: str | None = None,
 
     # ------------------------------------------------------------ 보기
 
-    def filters(library_id: int, tag: str | None, period: str, bucket: str | None):
+    def filters(library_id: int, tag: str | None, period: str, bucket: str | None,
+                uncertain: bool):
         where, params = ["library_id = ?", "status = 'active'"], [library_id]
         if tag:
             where.append("id IN (SELECT photo_id FROM photo_tags JOIN tags ON tags.id = tag_id "
                          "WHERE name = ?)")
             params.append(tag)
+        if uncertain:  # 촬영일을 몰라 파일 수정일을 쓴 사진
+            where.append("date_source = 'mtime'")
         if bucket:
             where.append(f"{PERIOD_SQL[period]} = ?")
             params.append(bucket)
         return " AND ".join(where), params
 
     @app.get("/api/periods")
-    def periods(library_id: int, period: Period = "month", tag: str | None = None):
-        where, params = filters(library_id, tag, period, None)
+    def periods(library_id: int, period: Period = "month", tag: str | None = None,
+                uncertain: bool = False):
+        where, params = filters(library_id, tag, period, None, uncertain)
         with db.connect() as con:
             return [dict(r) for r in con.execute(
                 f"SELECT {PERIOD_SQL[period]} AS bucket, COUNT(*) AS count FROM photos "
@@ -238,9 +243,9 @@ def create_app(data_dir: Path, password: str | None = None,
 
     @app.get("/api/photos")
     def photos(library_id: int, period: Period = "month", bucket: str | None = None,
-               tag: str | None = None, before: str | None = None, before_id: int = 0,
-               limit: int = Query(200, ge=1, le=1000)):
-        where, params = filters(library_id, tag, period, bucket)
+               tag: str | None = None, uncertain: bool = False, before: str | None = None,
+               before_id: int = 0, limit: int = Query(200, ge=1, le=1000)):
+        where, params = filters(library_id, tag, period, bucket, uncertain)
         if before:
             where += " AND (taken_at, id) < (?, ?)"
             params += [before, before_id]
