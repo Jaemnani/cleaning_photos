@@ -823,9 +823,6 @@ const tally = (groups, sign) => {
 async function resolve(groups) {
   const c = clean;
   if (c.busy || !groups.length) return;
-  const empty = groups.filter((g) => g.items.length > 1 && ![...g.keeps.values()].includes(true)).length;
-  if (empty && !confirm(groups.length > 1
-    ? `한 장도 남지 않는 묶음이 ${empty}개 있습니다. 계속할까요?` : "이 묶음의 사진을 한 장도 남기지 않습니다. 계속할까요?")) return;
   c.busy = true;
   try {
     const pick = (g, value) => [...g.keeps].filter(([, k]) => k === value).map(([id]) => id);
