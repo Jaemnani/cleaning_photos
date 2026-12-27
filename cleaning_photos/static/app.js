@@ -53,6 +53,7 @@ const fmtDate = (options) => {
   const f = new Intl.DateTimeFormat("ko-KR", options);
   return (iso) => f.format(new Date(`${iso}T00:00:00`));
 };
+const UNKNOWN = "unknown";       // 촬영일을 모르는 사진을 모아 둔 날(이자 달). 항상 맨 뒤에 온다
 const longDay = fmtDate({ year: "numeric", month: "long", day: "numeric", weekday: "short" });
 const shortDay = fmtDate({ month: "numeric", day: "numeric" });
 function bucketLabel(bucket) {
@@ -415,7 +416,7 @@ async function jump(month, reload = false) {
 
 // 전체 기간 타임라인. 정리 순서와 상관없이 왼쪽이 과거다.
 
-const monthLabel = (month) => `${month.slice(0, 4)}년 ${+month.slice(5)}월`;
+const monthLabel = (month) => month === UNKNOWN ? "날짜가 불확실한 사진" : `${month.slice(0, 4)}년 ${+month.slice(5)}월`;
 const binLabel = (bin) => bin.length > 1 ? `${monthLabel(bin[0].month)} ~ ${monthLabel(bin.at(-1).month)}` : monthLabel(bin[0].month);
 const sum = (months, key) => months.reduce((n, m) => n + m[key], 0);
 const binStatus = (bin) => {
@@ -434,8 +435,13 @@ function buildTimeline(c) {
   t.node = el("section", { class: "timeline" },
     el("div", { class: "tl-head" }, t.now,
       el("span", { class: "muted" }, el("i", { class: "key done" }), "완료", el("i", { class: "key" }), "남음"),
-      c.uncertain > 0 && el("button", { class: "link", title: "촬영일 정보가 없어 파일 수정일을 썼습니다. 실제와 다른 달에 있을 수 있습니다. 누르면 사진을 볼 수 있습니다.",
-        onclick: () => browse({ uncertain: true }) }, `날짜가 불확실한 사진 ${number(c.uncertain)}장`),
+      c.uncertain > 0 && el("button", { class: "link", title: "촬영일 정보가 없어 파일 수정일을 썼습니다. 날짜와 상관없이 한곳에 모아 두었습니다. 누르면 하나씩 정리합니다.",
+        onclick: guard(async () => {
+          const month = c.months.find((m) => m.month === UNKNOWN && m.remaining > 0);
+          if (!month) return browse({ uncertain: true });
+          if (!c.busy) await jump(month);
+          c.detail.focus();
+        }) }, `날짜가 불확실한 사진 ${number(c.uncertain)}장`),
       c.strays.length > 0 && el("span", { class: "muted strays", title: "카메라 시계가 맞지 않았을 수 있어 전체 기간에서 뺐습니다. 달을 누르면 사진을 볼 수 있습니다." },
         `동떨어진 날짜 ${number(sum(c.strays, "photos"))}장`,
         c.strays.slice(0, 3).map(({ month }) => el("button", { onclick: () => browse({ bucket: month }) }, monthLabel(month))),
@@ -452,7 +458,7 @@ function buildTimeline(c) {
   plot.addEventListener("pointermove", (event) => {
     if (event.pointerType === "touch") return;
     t.tip.hidden = false;
-    t.tip.textContent = event.target.closest(".tl-gap") ? "사진이 없는 기간" : binStatus(binAt(event).months);
+    t.tip.textContent = event.target.closest(".tl-gap")?.textContent ? "사진이 없는 기간" : binStatus(binAt(event).months);
     const width = plot.clientWidth, half = t.tip.offsetWidth / 2;
     t.tip.style.left = `${Math.max(half, Math.min(width - half, event.clientX - plot.getBoundingClientRect().left))}px`;
   });
@@ -489,18 +495,21 @@ function buildTimeline(c) {
   new ResizeObserver(() => { if (clean === c) drawTimeline(); }).observe(plot);
 }
 
-const chronological = (c) => c.order === "asc" ? c.months : [...c.months].reverse();
+const dated = (c) => c.months.filter((m) => m.month !== UNKNOWN);
+const chronological = (c) => c.order === "asc" ? c.months
+  : [...dated(c).reverse(), ...c.months.filter((m) => m.month === UNKNOWN)];
 
 /** 막대가 누를 수 있는 너비보다 얇아지면 3개월, 6개월, 1년… 단위로 묶는다. 서버가 뺀 긴 빈 구간은 ⋯로 끊는다. */
 function drawTimeline() {
   const c = clean, t = c.timeline, months = chronological(c);
   const index = (m) => +m.month.slice(0, 4) * 12 + +m.month.slice(5) - 1;
-  const broken = (i) => i > 0 && index(months[i]) - index(months[i - 1]) > 1;
-  const width = t.bars.clientWidth - 32 * months.filter((_, i) => broken(i)).length;
+  const unknown = (m) => m.month === UNKNOWN;
+  const broken = (i) => i > 0 && (unknown(months[i]) || index(months[i]) - index(months[i - 1]) > 1);
+  const width = t.bars.clientWidth - 60 * months.filter(unknown).length - 32 * months.filter((_, i) => broken(i)).length;
   const least = matchMedia("(max-width: 900px)").matches ? 12 : 5;
   const size = [1, 3, 6, 12, 24, 60].find((n) => width / (Math.ceil(months.length / n) + 1) >= least) ?? 120;
   // 묶을 때는 1월, 4월처럼 달력에 맞춰 끊는다
-  const slot = (m) => Math.floor(index(m) / size);
+  const slot = (m) => unknown(m) ? UNKNOWN : Math.floor(index(m) / size);
   t.bins = [];
   months.forEach((m, i) => {
     if (broken(i) || t.bins.at(-1)?.slot !== slot(m)) t.bins.push({ slot: slot(m), months: [], gap: broken(i) });
@@ -509,8 +518,8 @@ function drawTimeline() {
   t.bars.replaceChildren(...t.bins.flatMap((bin) => {
     bin.fill = el("i");
     bin.bar = el("div", {}, bin.fill);
-    bin.node = el("div", { class: "tl-bin" }, bin.bar);
-    return bin.gap ? [el("div", { class: "tl-gap" }, "⋯"), bin.node] : [bin.node];
+    bin.node = el("div", { class: `tl-bin ${bin.slot === UNKNOWN ? "unknown" : ""}` }, bin.bar);
+    return bin.gap ? [el("div", { class: "tl-gap" }, bin.slot === UNKNOWN ? "" : "⋯"), bin.node] : [bin.node];
   }));
 
   // 자리가 넉넉하면 달마다, 아니면 해가 바뀌는 곳에만 이름을 단다
@@ -520,10 +529,12 @@ function drawTimeline() {
   t.bins.forEach(({ node, gap, months: [first] }, i) => {
     const box = node.getBoundingClientRect(), x = box.left - left, year = first.month.slice(0, 4);
     const starts = !i || gap || t.bins[i - 1].months[0].month.slice(0, 4) !== year;
-    if (monthly) {
+    if (unknown(first)) {
+      labels.push(el("span", { class: "mid", style: `left:${x + box.width / 2}px` }, "불확실"));
+    } else if (monthly) {
       labels.push(el("span", { class: "mid", style: `left:${x + box.width / 2}px` },
         starts ? `${year}.${+first.month.slice(5)}` : `${+first.month.slice(5)}월`));
-    } else if (starts && x - last >= (gap ? 32 : 44) && t.bars.clientWidth - x >= 32) {
+    } else if (starts && x - last >= (gap ? 32 : 44) && box.left - left <= width - 32 + 32 * t.bins.slice(0, i + 1).filter((b) => b.gap).length) {
       labels.push(el("span", { style: `left:${x}px` }, year));
       last = x;
     }
@@ -534,10 +545,11 @@ function drawTimeline() {
 function paintTimeline() {
   const { bins } = clean.timeline;
   const counts = bins.map(({ months }) => [sum(months, "done"), sum(months, "remaining")]);
-  const top = Math.max(1, ...counts.map(([a, b]) => a + b));
+  // 날짜 없는 사진은 한곳에 몰려 있어, 함께 재면 다른 달의 막대가 보이지 않을 만큼 낮아진다
+  const top = Math.max(1, ...counts.filter((_, i) => bins[i].slot !== UNKNOWN).map(([a, b]) => a + b));
   bins.forEach(({ bar, fill }, i) => {
     const [done, remaining] = counts[i], all = done + remaining;
-    bar.style.height = all ? `${Math.max(8, all / top * 100)}%` : "0";
+    bar.style.height = all ? `${Math.min(100, Math.max(8, all / top * 100))}%` : "0";
     fill.style.height = all ? `${done / all * 100}%` : "0";
   });
   markTimeline();
@@ -558,7 +570,7 @@ function addGroup(group, anchor) {
   let day = c.days.get(group.day);
   if (!day) {
     const button = el("button", { onclick: guard(() => resolve(day.groups.filter((g) => !g.done))) });
-    const head = el("div", { class: "day-head" }, el("h2", {}, longDay(group.day)), button);
+    const head = el("div", { class: "day-head" }, el("h2", {}, group.day === UNKNOWN ? "날짜가 불확실한 사진" : longDay(group.day)), button);
     day = { groups: [], button, head, node: el("section", { class: "day" }, head) };
     c.days.set(group.day, day);
     anchor.before(day.node);
@@ -617,13 +629,14 @@ function paintGroup(group) {
   const left = day.groups.filter((g) => !g.done);
   day.node.hidden = !left.length;
   const drop = dropCount(left);
-  day.button.textContent = drop ? `이 날 ${number(drop)}장 버리기` : "이 날 모두 남기기";
+  const here = group.day === UNKNOWN ? "이 구역" : "이 날";
+  day.button.textContent = drop ? `${here} ${number(drop)}장 버리기` : `${here} 모두 남기기`;
 }
 function paintSummary() {
   const c = clean;
   const all = chronological(c), done = sum(all, "done"), total = done + sum(all, "remaining");
   c.summary.replaceChildren(...(total ? [
-    el("strong", {}, binLabel(all)),
+    el("strong", {}, binLabel(dated(c).length ? all.filter((m) => m.month !== UNKNOWN) : all)),
     // 하나라도 남았으면 100%로 올림하지 않는다
     ` 묶음 ${number(total)}개 중 ${number(done)}개 완료 (${Math.floor(done / total * 100)}%)`,
     // 적용 버튼이 나타날 때 줄이 밀리지 않게 자리를 내준다
@@ -765,8 +778,8 @@ function paintDetail() {
   }
   c.stage.classList.toggle("keep", kept);
   c.head.replaceChildren(
-    el("strong", {}, `${group.exact ? "같은 파일" : "비슷한 사진"} ${ids.length}장 중 ${group.index + 1}번째`),
-    el("span", { class: "muted caption" }, [photo.path, photo.taken_at.slice(11), photo.width && `${photo.width}×${photo.height}`, bytes(photo.size), badge(photo)].filter(Boolean).join(" · ")),
+    el("strong", {}, ids.length < 2 ? "비슷한 사진 없음" : `${group.exact ? "같은 파일" : "비슷한 사진"} ${ids.length}장 중 ${group.index + 1}번째`),
+    el("span", { class: "muted caption" }, [photo.path, photo.date_source === "mtime" ? `수정일 ${photo.taken_at.slice(0, 10)}` : photo.taken_at.slice(11), photo.width && `${photo.width}×${photo.height}`, bytes(photo.size), badge(photo)].filter(Boolean).join(" · ")),
     ...(photo.reasons.length ? [el("span", {}, photo.reasons.join(", "))] : []));
   c.actions.replaceChildren(
     el("button", { class: `keep-toggle ${kept ? "keep" : ""}`, "aria-pressed": String(kept),
@@ -774,7 +787,7 @@ function paintDetail() {
     el("button", { class: "danger", onclick: () => setKeep(group, ids, false) }, "전부 버림", hint("D")),
     el("button", { onclick: () => setKeep(group, ids, true) }, "전부 남김", hint("E")),
     el("button", { class: "primary push", onclick: guard(() => resolve([group])) },
-      !drop ? `${keep}장 모두 남기고 다음` : !keep ? `${drop}장 모두 버리고 다음` : `${keep}장 남기고 ${drop}장 버리기`, hint("F")));
+      ids.length < 2 ? (keep ? "남기고 다음" : "버리고 다음") : !drop ? `${keep}장 모두 남기고 다음` : !keep ? `${drop}장 모두 버리고 다음` : `${keep}장 남기고 ${drop}장 버리기`, hint("F")));
 }
 
 /** 다음(1)이나 이전(-1) 묶음으로. 끝까지 갔으면 건너뛴 첫 묶음으로 돌아온다. */
@@ -790,7 +803,7 @@ async function step(direction) {
   const next = seek();
   if (next) return focusGroup(next);
   if (direction < 0 && !c.current.done) return;
-  if (reviewed.size) toast(`끝까지 봤습니다. '검토한 ${number(reviewed.size)}묶음 적용'을 누르면 한꺼번에 정리합니다.`);
+  if (reviewed.size) toast(`목록 끝입니다. '검토한 ${number(reviewed.size)}묶음 적용'(Shift+F)으로 한꺼번에 정리할 수 있습니다.`);
   const month = c.months.find((m) => m.remaining > 0);
   if (month) await jump(month);
   else await render();
@@ -810,7 +823,7 @@ const tally = (groups, sign) => {
 async function resolve(groups) {
   const c = clean;
   if (c.busy || !groups.length) return;
-  const empty = groups.filter((g) => ![...g.keeps.values()].includes(true)).length;
+  const empty = groups.filter((g) => g.items.length > 1 && ![...g.keeps.values()].includes(true)).length;
   if (empty && !confirm(groups.length > 1
     ? `한 장도 남지 않는 묶음이 ${empty}개 있습니다. 계속할까요?` : "이 묶음의 사진을 한 장도 남기지 않습니다. 계속할까요?")) return;
   c.busy = true;

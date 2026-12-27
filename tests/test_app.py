@@ -203,9 +203,7 @@ def test_progress_covers_whole_period_and_survives_undo(app, root):
 
 def test_stray_dates_do_not_stretch_the_period(app, root):
     for i in range(60):
-        save(root / f"n{i}.png", scene(i, (60, 45)))
-        when = datetime(2024, 5 + i % 2, 1 + i % 28).timestamp()
-        os.utime(root / f"n{i}.png", (when, when))
+        save(root / f"n{i}.jpg", scene(i, (60, 45)), f"2024:{5 + i % 2:02d}:{1 + i % 28:02d} 10:00:00")
     save(root / "reset.jpg", scene(99), "2000:01:01 00:03:00")
     app.scan()
     result = app.get("progress", library_id=app.lib)
@@ -230,6 +228,36 @@ def test_uncertain_dates_can_be_listed(app, root):
     assert [p["path"] for p in app.get("photos", **query)] == ["nodate.jpg"]
     assert sum(p["count"] for p in app.get("periods", **query)) == 1
     assert len(app.get("photos", library_id=app.lib)) == 3
+
+
+def test_unknown_dates_are_reviewed_as_one_day(app, root):
+    burst(root)                                                      # 날짜를 아는 묶음 하나
+    for i, (seed, day) in enumerate([(5, 1), (5, 20), (6, 3)]):      # 수정일이 달라도 서로 비교한다
+        path = root / f"copy{i}.jpg"
+        save(path, scene(seed), quality=90 - i * 10)
+        when = datetime(2025, 3, day).timestamp()
+        os.utime(path, (when, when))
+    app.scan()
+
+    def unknown():
+        return next(m for m in app.get("progress", library_id=app.lib)["months"]
+                    if m["month"] == "unknown")
+    result = app.get("progress", library_id=app.lib)
+    assert [m["month"] for m in result["months"]] == ["2024-05", "unknown"]
+    assert [g["day"] for g in app.groups()["groups"]] == ["2024-05-01", "unknown", "unknown"]
+    groups = app.groups(month="unknown")["groups"]
+    assert sorted(len(g["items"]) for g in groups) == [1, 2]
+
+    single = next(g for g in groups if len(g["items"]) == 1)["items"][0]
+    assert single["keep"]
+    app.post("groups/resolve-all", library_id=app.lib)               # 짝이 없는 사진은 남아 있다
+    assert (unknown()["done"], unknown()["remaining"]) == (1, 1)
+    done = app.post("groups/resolve", groups=[{"keep": [single["id"]], "trash": []}])
+    assert (unknown()["done"], unknown()["remaining"]) == (2, 0)
+    app.post("groups/undo", restore=done["done"], unkeep=done["newly_kept"], reviews=done["reviews"])
+    assert (unknown()["done"], unknown()["remaining"]) == (1, 1)
+    app.post(f"libraries/{app.lib}/reset-reviews")
+    assert (unknown()["done"], unknown()["remaining"]) == (0, 2)     # 남은 두 장이 다시 나온다
 
 
 def test_failed_group_is_not_counted_as_done(app, root):

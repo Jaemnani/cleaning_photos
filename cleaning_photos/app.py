@@ -19,11 +19,12 @@ from pydantic import BaseModel, Field
 
 from . import media, trash
 from .db import Database, add_tag, prune_tags
-from .grouping import build_groups
+from .grouping import UNKNOWN_DAY, build_groups, day_of
 from .scanner import Scanner
 
 STATIC = Path(__file__).parent / "static"
 LONG_GAP = 12        # 이만큼(개월) 넘게 사진이 없으면 타임라인을 끊는다
+GROUP_PAGE = 500     # 날짜를 모르는 묶음은 한 번에 이만큼만 보낸다. 정리하면 다음이 이어진다
 STRAY_SHARE = 0.02   # 끊어진 구간의 사진이 전체의 이 비율보다 적으면 날짜가 잘못된 것으로 의심한다
 BROWSER_IMAGES = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".avif"}
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "[::1]"}
@@ -346,14 +347,15 @@ def create_app(data_dir: Path, password: str | None = None,
                 "WHERE library_id = ? GROUP BY month", (library_id,))})
             photos = {r["month"]: r["n"] for r in con.execute(
                 "SELECT substr(taken_at, 1, 7) AS month, COUNT(*) AS n FROM photos "
-                "WHERE library_id = ? AND status = 'active' GROUP BY month", (library_id,))}
+                "WHERE library_id = ? AND status = 'active' AND date_source != 'mtime' "
+                "GROUP BY month", (library_id,))}
             uncertain = con.execute(
                 "SELECT COUNT(*) FROM photos WHERE library_id = ? AND status = 'active' "
                 "AND date_source = 'mtime'", (library_id,)).fetchone()[0]
             order = clean_order(con)
         remaining = Counter(g["day"][:7] for g in found)
         spans: list[list[int]] = []  # 달을 0년 1월부터 센 번호로 바꿔, 가까운 달끼리 모은다
-        for month in sorted({*photos, *done, *remaining}):
+        for month in sorted({*photos, *done, *remaining} - {UNKNOWN_DAY}):
             index = int(month[:4]) * 12 + int(month[5:]) - 1
             if spans and index - spans[-1][-1] <= LONG_GAP:
                 spans[-1].append(index)
@@ -374,6 +376,9 @@ def create_app(data_dir: Path, password: str | None = None,
                            for r in rows if r["photos"]]
         if order == "desc":
             months.reverse()
+        if remaining[UNKNOWN_DAY] or done[UNKNOWN_DAY]:
+            months.append({"month": UNKNOWN_DAY, "photos": uncertain,
+                           "remaining": remaining[UNKNOWN_DAY], "done": done[UNKNOWN_DAY]})
         drop = [i["row"]["size"] for g in found for i in g["items"] if not i["keep"]]
         return {"order": order, "months": months, "strays": strays,
                 "uncertain": uncertain,
@@ -390,6 +395,8 @@ def create_app(data_dir: Path, password: str | None = None,
             for g in found:
                 if month and g["day"][:7] != month:
                     continue
+                if g["day"] == UNKNOWN_DAY and len(page) >= GROUP_PAGE:
+                    break
                 items = [{**d, "keep": i["keep"], "score": i["score"], "reasons": i["reasons"]}
                          for d, i in zip(describe(con, [i["row"] for i in g["items"]]), g["items"])]
                 page.append({"day": g["day"], "exact": g["exact"], "items": items})
@@ -401,8 +408,8 @@ def create_app(data_dir: Path, password: str | None = None,
     def resolve_groups(groups: list[GroupIn], mark_kept: bool = True) -> dict:
         """묶음을 정리하고, 문제없이 끝난 묶음만 완료로 기록한다."""
         with db.connect() as con:
-            taken = dict(con.execute("SELECT id, taken_at FROM photos WHERE status = 'active'")
-                         .fetchall())
+            rows = {r["id"]: r for r in con.execute(
+                "SELECT id, taken_at, date_source FROM photos WHERE status = 'active'")}
         result = trash_ids([pid for g in groups for pid in g.trash])
         failed = {e["id"] for e in result["errors"]}
         now = datetime.now().isoformat(timespec="seconds")
@@ -413,12 +420,12 @@ def create_app(data_dir: Path, password: str | None = None,
                     (pid,)).rowcount]
             result["reviews"] = []
             for g in groups:
-                days = [taken[pid][:10] for pid in g.keep + g.trash if pid in taken]
-                if days and not failed.intersection(g.trash):
+                members = [rows[pid] for pid in g.keep + g.trash if pid in rows]
+                if members and not failed.intersection(g.trash):
                     result["reviews"].append(con.execute(
                         "INSERT INTO reviews (library_id, day, kept, reviewed_at) "
                         "SELECT library_id, ?, ?, ? FROM photos WHERE id = ?",
-                        (min(days), len(g.keep), now, (g.keep + g.trash)[0])).lastrowid)
+                        (day_of(members), len(g.keep), now, (g.keep + g.trash)[0])).lastrowid)
         return result
 
     @app.post("/api/groups/resolve")
@@ -454,6 +461,9 @@ def create_app(data_dir: Path, password: str | None = None,
                 for i in g["items"]:
                     pid = i["row"]["id"]
                     pick[overrides.get(pid, i["keep"])].append(pid)
+                # 짝이 없는 사진은 추천할 것이 없으므로, 직접 버리기로 고른 것만 처리한다
+                if len(g["items"]) < 2 and not pick[False]:
+                    continue
                 decided.append(GroupIn(keep=pick[True], trash=pick[False]))
             # 완전 중복만 지울 때는 유사 사진 검토가 남아 있으므로 확정 표시를 하지 않는다
             return resolve_groups(decided, mark_kept=not body.exact_only)
@@ -462,8 +472,9 @@ def create_app(data_dir: Path, password: str | None = None,
     def reset_reviews(library_id: int):
         with db.connect() as con:
             con.execute("UPDATE photos SET kept = 0 WHERE library_id = ?", (library_id,))
-            # 두 장 이상 남긴 묶음은 다시 '남음'으로 나타나므로 완료에서 뺀다
-            con.execute("DELETE FROM reviews WHERE library_id = ? AND kept > 1", (library_id,))
+            # 다시 '남음'으로 나타날 묶음은 완료에서 뺀다. 날짜를 모르면 한 장만 남아도 나타난다
+            con.execute("DELETE FROM reviews WHERE library_id = ? AND kept > (day != ?)",
+                        (library_id, UNKNOWN_DAY))
         return {"ok": True}
 
     # ------------------------------------------------------------ 휴지통

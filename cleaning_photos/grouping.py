@@ -29,6 +29,9 @@ SENSITIVITY = {
 }
 SCREENSHOT_LIMIT = 2  # 채팅·문서 캡처는 내용이 달라도 구도가 같다
 
+UNKNOWN_DAY = "unknown"  # 촬영일을 모르는 사진은 모두 이 하루에 찍은 것처럼 다룬다
+MAX_CLUSTER = 5000       # 비교 횟수가 장수의 제곱이라 이보다 많으면 나눠서 비교한다
+
 _COPY_NAME = re.compile(r"\(\d+\)|copy|복사본|사본|_\d$| \d$", re.IGNORECASE)
 
 
@@ -109,9 +112,17 @@ def _rank(members: list[sqlite3.Row]) -> list[dict]:
     return ranked
 
 
+def day_of(members: list[sqlite3.Row]) -> str:
+    """묶음의 날짜. 파일 수정일은 믿을 수 없으므로 날짜로 치지 않는다."""
+    return min((m["taken_at"][:10] for m in members if m["date_source"] != "mtime"),
+               default=UNKNOWN_DAY)
+
+
 def build_groups(con: sqlite3.Connection, library_id: int, sensitivity: str = "normal",
                  keep: int = 1, exact_only: bool = False,
                  newest_first: bool = False) -> list[dict]:
+    """정리할 묶음. 촬영일을 모르는 사진은 비슷한 짝이 없어도 한 장짜리 묶음으로 넣어,
+    날짜로 찾을 수 없는 사진을 빠짐없이 훑어볼 수 있게 한다."""
     limit = SENSITIVITY[sensitivity]
     rows = con.execute("SELECT * FROM photos WHERE library_id = ? AND status = 'active' "
                        "AND date_source != '' ORDER BY taken_at, id", (library_id,)).fetchall()
@@ -123,19 +134,26 @@ def build_groups(con: sqlite3.Connection, library_id: int, sensitivity: str = "n
 
     by_day, groups = defaultdict(list), []
     for members in nodes.values():
+        members.sort(key=lambda m: m["date_source"] == "mtime")  # 날짜를 아는 사본이 대표가 된다
         head = members[0]
         if exact_only or head["phash"] is None:
             groups.append(members)
         else:
-            by_day[head["taken_at"][:10]].append(members)
+            by_day[day_of(members)].append(members)
     for day_nodes in by_day.values():
-        for cluster in _cluster_day(tuple(tuple(m[0][f] for f in _CLUSTER_FIELDS) for m in day_nodes), limit):
-            groups.append([m for i in cluster for m in day_nodes[i]])
+        for start in range(0, len(day_nodes), MAX_CLUSTER):
+            part = day_nodes[start:start + MAX_CLUSTER]
+            keys = tuple(tuple(m[0][f] for f in _CLUSTER_FIELDS) for m in part)
+            for cluster in _cluster_day(keys, limit):
+                groups.append([m for i in cluster for m in part[i]])
 
     result = []
     for members in groups:
         # 전부 남기기로 확정한 묶음은 새 사진이 섞이기 전까지 다시 묻지 않는다
-        if len(members) < 2 or all(m["kept"] for m in members):
+        if all(m["kept"] for m in members):
+            continue
+        day = day_of(members)
+        if len(members) < 2 and (day != UNKNOWN_DAY or exact_only):
             continue
         ranked = _rank(members)
         survivors = 0
@@ -144,9 +162,10 @@ def build_groups(con: sqlite3.Connection, library_id: int, sensitivity: str = "n
                 not item["duplicate"] and survivors < keep)
             survivors += item["keep"]
         result.append({
-            "day": min(m["taken_at"] for m in members)[:10],
+            "day": day,
             "exact": len({m["sha256"] or m["id"] for m in members}) == 1,
             "items": ranked,
         })
     result.sort(key=lambda g: (g["day"], g["items"][0]["row"]["taken_at"]), reverse=newest_first)
+    result.sort(key=lambda g: g["day"] == UNKNOWN_DAY)  # 어느 순서로 정리하든 맨 뒤
     return result
