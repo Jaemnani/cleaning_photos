@@ -38,6 +38,19 @@ CREATE UNIQUE INDEX IF NOT EXISTS photos_path ON photos (library_id, rel_path)
     WHERE status != 'trashed';
 CREATE INDEX IF NOT EXISTS photos_timeline ON photos (library_id, status, taken_at, id);
 CREATE INDEX IF NOT EXISTS photos_size ON photos (library_id, size);
+-- 정리를 끝낸 묶음. 묶음 자체는 저장하지 않으므로 진행율은 이 기록과 남은 묶음 수로 계산한다
+CREATE TABLE IF NOT EXISTS reviews (
+    id INTEGER PRIMARY KEY,
+    library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+    day TEXT NOT NULL,                      -- 묶음에서 가장 이른 촬영일
+    kept INTEGER NOT NULL,                  -- 남긴 장수
+    reviewed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS reviews_library ON reviews (library_id, day);
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS tags (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL UNIQUE COLLATE NOCASE

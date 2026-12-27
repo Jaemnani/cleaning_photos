@@ -8,6 +8,7 @@
   --keep: light-dark(#16713d, #5cc98a);
   --drop: light-dark(#b3341f, #f08a75);
   --accent: light-dark(#1c4f8f, #8ab8f2);
+  --todo: light-dark(#a9c0de, #3b5475);
   --on-accent: light-dark(#fff, #10203a);
 }
 * { box-sizing: border-box; }
@@ -78,6 +79,23 @@ body.fit .bar { margin-bottom: 12px; }
 .settings > div { position: absolute; right: 0; top: calc(100% + 6px); z-index: 4; display: grid; gap: 12px; width: 270px; padding: 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 6px 24px #0004; }
 .settings label:not(.check) { display: grid; gap: 4px; }
 .settings p { margin: 0; font-size: 13px; }
+
+.timeline { flex: none; margin-bottom: 12px; padding: 8px 12px 4px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+.tl-head { display: flex; flex-wrap: wrap; gap: 2px 18px; font-size: 13px; }
+.tl-head strong { margin-right: auto; }
+.key { display: inline-block; width: 11px; height: 11px; margin: 0 5px 0 0; border-radius: 3px; background: var(--todo); vertical-align: -1px; }
+.key:not(.done) { margin-left: 12px; }
+.key.done, .tl-bin i { background: var(--accent); }
+.tl-plot { position: relative; margin-top: 8px; cursor: pointer; touch-action: manipulation; }
+.tl-bars { display: flex; height: 46px; border-bottom: 1px solid var(--line); }
+.tl-bin { flex: 1; min-width: 0; display: flex; align-items: flex-end; padding: 0 1px; border-radius: 3px 3px 0 0; }
+.tl-bin > div { flex: 1; display: flex; align-items: flex-end; overflow: hidden; border-radius: 3px 3px 0 0; background: var(--todo); }
+.tl-bin i { width: 100%; }
+.tl-bin:hover { background: var(--bg); }
+.tl-bin.now { background: var(--bg); box-shadow: 0 0 0 2px var(--text); }
+.tl-years { position: relative; height: 18px; font-size: 12px; color: var(--muted); }
+.tl-years span { position: absolute; }
+.tl-tip { position: absolute; bottom: 100%; z-index: 3; transform: translateX(-50%); padding: 3px 9px; border-radius: 6px; background: var(--text); color: var(--bg); font-size: 13px; white-space: nowrap; pointer-events: none; }
 
 .clean { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(300px, 38%) minmax(0, 1fr); gap: 20px; }
 .list { position: relative; overflow-y: auto; overflow-anchor: none; overscroll-behavior: contain; padding-right: 6px; }
@@ -151,7 +169,10 @@ dialog::backdrop { background: #000a; }
   body.fit main { padding: 10px 12px; }
   body.fit .bar { gap: 6px; font-size: 13px; }
   .bar .push:empty { display: none; }
-  .clean { grid-template: minmax(0, 1fr) 215px / minmax(0, 1fr); gap: 10px; }
+  .saving { display: none; }
+  .timeline { margin-bottom: 8px; padding: 6px 8px 0; }
+  .tl-bars { height: 28px; }
+  .clean { grid-template: minmax(0, 1fr) 185px / minmax(0, 1fr); gap: 10px; }
   .detail { order: -1; }
   .list { padding: 0; }
   /* 썸네일의 남김/버림 표시와 겹치는 버튼은 빼고 한 줄에 맞춘다 */

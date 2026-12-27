@@ -6,7 +6,9 @@ import mimetypes
 import os
 import secrets
 import string
+from collections import Counter
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
@@ -45,14 +47,23 @@ class TagIn(Ids):
     name: str = Field(min_length=1, max_length=50)
 
 
-class ResolveIn(BaseModel):
+class GroupIn(BaseModel):
     keep: list[int]
     trash: list[int]
+
+
+class ResolveIn(BaseModel):
+    groups: list[GroupIn]
+
+
+class SettingsIn(BaseModel):
+    clean_order: Literal["asc", "desc"]
 
 
 class UndoIn(BaseModel):
     restore: list[int]
     unkeep: list[int]
+    reviews: list[int] = []
 
 
 class ResolveAllIn(BaseModel):
@@ -303,35 +314,94 @@ def create_app(data_dir: Path, password: str | None = None,
 
     # ------------------------------------------------------------ 정리
 
+    def clean_order(con) -> str:
+        row = con.execute("SELECT value FROM settings WHERE key = 'clean_order'").fetchone()
+        return row["value"] if row else "asc"
+
+    @app.post("/api/settings")
+    def save_settings(body: SettingsIn):
+        with db.connect() as con:
+            con.execute("INSERT OR REPLACE INTO settings VALUES ('clean_order', ?)",
+                        (body.clean_order,))
+        return {"ok": True}
+
+    @app.get("/api/progress")
+    def progress(library_id: int, sensitivity: Sensitivity = "normal",
+                 keep: int = Query(1, ge=1, le=10), exact_only: bool = False):
+        """색인된 모든 사진의 기간을 달로 나눠, 달마다 끝낸 묶음과 남은 묶음을 센다."""
+        with db.connect() as con:
+            found = build_groups(con, library_id, sensitivity, keep, exact_only)
+            done = Counter({r["month"]: r["n"] for r in con.execute(
+                "SELECT substr(day, 1, 7) AS month, COUNT(*) AS n FROM reviews "
+                "WHERE library_id = ? GROUP BY month", (library_id,))})
+            span = con.execute(
+                "SELECT MIN(taken_at) AS first, MAX(taken_at) AS last, "
+                "COALESCE(SUM(date_source = 'mtime'), 0) AS uncertain FROM photos "
+                "WHERE library_id = ? AND status = 'active'", (library_id,)).fetchone()
+            order = clean_order(con)
+        remaining = Counter(g["day"][:7] for g in found)
+        edges = [*done, *remaining, *(span[k][:7] for k in ("first", "last") if span[k])]
+        months = []
+        if edges:
+            (y, m), end = map(int, min(edges).split("-")), max(edges)
+            while (month := f"{y:04d}-{m:02d}") <= end:
+                months.append({"month": month, "remaining": remaining[month], "done": done[month]})
+                y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+        if order == "desc":
+            months.reverse()
+        drop = [i["row"]["size"] for g in found for i in g["items"] if not i["keep"]]
+        return {"order": order, "months": months, "uncertain": span["uncertain"],
+                "removable": len(drop), "removable_bytes": sum(drop)}
+
     @app.get("/api/groups")
     def groups(library_id: int, sensitivity: Sensitivity = "normal",
                keep: int = Query(1, ge=1, le=10), exact_only: bool = False,
-               offset: int = 0, limit: int = Query(30, ge=1, le=200)):
+               month: str | None = None):
         with db.connect() as con:
-            found = build_groups(con, library_id, sensitivity, keep, exact_only)
-            drop = [i["row"]["size"] for g in found for i in g["items"] if not i["keep"]]
+            found = build_groups(con, library_id, sensitivity, keep, exact_only,
+                                 clean_order(con) == "desc")
             page = []
-            for g in found[offset:offset + limit]:
+            for g in found:
+                if month and g["day"][:7] != month:
+                    continue
                 items = [{**d, "keep": i["keep"], "score": i["score"], "reasons": i["reasons"]}
                          for d, i in zip(describe(con, [i["row"] for i in g["items"]]), g["items"])]
                 page.append({"day": g["day"], "exact": g["exact"], "items": items})
-        return {"total": len(found), "removable": len(drop), "removable_bytes": sum(drop),
-                "groups": page}
+        return {"total": len(found), "groups": page}
 
-    def resolve_ids(keep: list[int], drop: list[int]) -> dict:
-        result = each(drop, lambda con, pid: trash.move_to_trash(con, pid, trash_dir))
+    def trash_ids(ids: list[int]) -> dict:
+        return each(ids, lambda con, pid: trash.move_to_trash(con, pid, trash_dir))
+
+    def resolve_groups(groups: list[GroupIn], mark_kept: bool = True) -> dict:
+        """묶음을 정리하고, 문제없이 끝난 묶음만 완료로 기록한다."""
         with db.connect() as con:
-            result["newly_kept"] = [pid for pid in keep if con.execute(
-                "UPDATE photos SET kept = 1 WHERE id = ? AND status = 'active' AND kept = 0",
-                (pid,)).rowcount]
+            taken = dict(con.execute("SELECT id, taken_at FROM photos WHERE status = 'active'")
+                         .fetchall())
+        result = trash_ids([pid for g in groups for pid in g.trash])
+        failed = {e["id"] for e in result["errors"]}
+        now = datetime.now().isoformat(timespec="seconds")
+        with db.connect() as con:
+            result["newly_kept"] = [
+                pid for g in groups if mark_kept for pid in g.keep if con.execute(
+                    "UPDATE photos SET kept = 1 WHERE id = ? AND status = 'active' AND kept = 0",
+                    (pid,)).rowcount]
+            result["reviews"] = []
+            for g in groups:
+                days = [taken[pid][:10] for pid in g.keep + g.trash if pid in taken]
+                if days and not failed.intersection(g.trash):
+                    result["reviews"].append(con.execute(
+                        "INSERT INTO reviews (library_id, day, kept, reviewed_at) "
+                        "SELECT library_id, ?, ?, ? FROM photos WHERE id = ?",
+                        (min(days), len(g.keep), now, (g.keep + g.trash)[0])).lastrowid)
         return result
 
     @app.post("/api/groups/resolve")
     def resolve(body: ResolveIn):
-        if set(body.keep) & set(body.trash):
+        if ({pid for g in body.groups for pid in g.keep}
+                & {pid for g in body.groups for pid in g.trash}):
             raise HTTPException(400, "같은 사진을 남기면서 버릴 수 없습니다")
         with exclusive_guard():
-            return resolve_ids(body.keep, body.trash)
+            return resolve_groups(body.groups)
 
     @app.post("/api/groups/undo")
     def undo(body: UndoIn):
@@ -341,6 +411,7 @@ def create_app(data_dir: Path, password: str | None = None,
             with db.connect() as con:
                 con.executemany("UPDATE photos SET kept = 0 WHERE id = ? AND status = 'active'",
                                 [(pid,) for pid in result["done"] + body.unkeep])
+                con.executemany("DELETE FROM reviews WHERE id = ?", [(i,) for i in body.reviews])
             return result
 
     @app.post("/api/groups/resolve-all")
@@ -349,19 +420,24 @@ def create_app(data_dir: Path, password: str | None = None,
             with db.connect() as con:
                 found = build_groups(con, body.library_id, body.sensitivity, body.keep,
                                      body.exact_only)
-            items = [i for g in found for i in g["items"]]
             overrides = dict.fromkeys(body.override_trash, False)
             overrides |= dict.fromkeys(body.override_keep, True)
-            for i in items:
-                i["keep"] = overrides.get(i["row"]["id"], i["keep"])
+            decided = []
+            for g in found:
+                pick = {True: [], False: []}
+                for i in g["items"]:
+                    pid = i["row"]["id"]
+                    pick[overrides.get(pid, i["keep"])].append(pid)
+                decided.append(GroupIn(keep=pick[True], trash=pick[False]))
             # 완전 중복만 지울 때는 유사 사진 검토가 남아 있으므로 확정 표시를 하지 않는다
-            keep = [] if body.exact_only else [i["row"]["id"] for i in items if i["keep"]]
-            return resolve_ids(keep, [i["row"]["id"] for i in items if not i["keep"]])
+            return resolve_groups(decided, mark_kept=not body.exact_only)
 
     @app.post("/api/libraries/{library_id}/reset-reviews")
     def reset_reviews(library_id: int):
         with db.connect() as con:
             con.execute("UPDATE photos SET kept = 0 WHERE library_id = ?", (library_id,))
+            # 두 장 이상 남긴 묶음은 다시 '남음'으로 나타나므로 완료에서 뺀다
+            con.execute("DELETE FROM reviews WHERE library_id = ? AND kept > 1", (library_id,))
         return {"ok": True}
 
     # ------------------------------------------------------------ 휴지통
@@ -384,7 +460,7 @@ def create_app(data_dir: Path, password: str | None = None,
     @app.post("/api/trash")
     def trash_add(body: Ids):
         with exclusive_guard():
-            return resolve_ids([], body.ids)
+            return trash_ids(body.ids)
 
     @app.post("/api/trash/restore")
     def trash_restore(body: Ids):

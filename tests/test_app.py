@@ -111,7 +111,7 @@ def test_recommends_sharp_photo_and_trash_roundtrip(app, root):
     assert [(i["path"], i["keep"]) for i in items] == [("a_sharp.jpg", True), ("b_blur.jpg", False)]
     assert "덜 선명함" in items[1]["reasons"]
 
-    result = app.post("groups/resolve", keep=[items[0]["id"]], trash=[items[1]["id"]])
+    result = app.post("groups/resolve", groups=[{"keep": [items[0]["id"]], "trash": [items[1]["id"]]}])
     assert result["errors"] == []
     assert not (root / "b_blur.jpg").exists()
     app.scan()  # 휴지통 폴더는 다시 색인되지 않는다
@@ -161,9 +161,53 @@ def test_undo_returns_group_to_review(app, root):
     before = app.groups()
     done = app.post("groups/resolve-all", library_id=app.lib)
     assert app.groups()["total"] == 0
-    app.post("groups/undo", restore=done["done"], unkeep=done["newly_kept"])
+    app.post("groups/undo", restore=done["done"], unkeep=done["newly_kept"],
+             reviews=done["reviews"])
     assert app.groups() == before
     assert (root / "b_blur.jpg").exists()
+
+
+def test_progress_covers_whole_period_and_survives_undo(app, root):
+    burst(root)                                                      # 2024-05: 묶음 하나
+    for k, name in enumerate("de"):
+        save(root / f"{name}.jpg", scene(5), f"2024:08:01 10:00:0{k}", quality=90 - k * 20)
+    save(root / "old.jpg", scene(3), "2023:12:31 09:00:00")          # 묶음이 없는 첫 달
+    app.scan()
+
+    def progress():
+        return app.get("progress", library_id=app.lib)
+
+    def counts():
+        return {m["month"]: (m["done"], m["remaining"]) for m in progress()["months"]
+                if m["done"] or m["remaining"]}
+    months = [m["month"] for m in progress()["months"]]
+    assert (months[0], months[-1], len(months)) == ("2023-12", "2024-08", 9)
+    assert counts() == {"2024-05": (0, 1), "2024-08": (0, 1)}
+    assert [g["day"] for g in app.groups()["groups"]] == ["2024-05-01", "2024-08-01"]
+
+    group = app.groups(month="2024-05")["groups"]
+    assert len(group) == 1
+    ids = [i["id"] for i in group[0]["items"]]
+    done = app.post("groups/resolve", groups=[{"keep": ids, "trash": []}])
+    assert counts() == {"2024-05": (1, 0), "2024-08": (0, 1)}
+    app.post(f"libraries/{app.lib}/reset-reviews")                   # 모두 남긴 묶음은 다시 남음으로
+    assert counts()["2024-05"] == (0, 1)
+    done = app.post("groups/resolve", groups=[{"keep": ids[:1], "trash": ids[1:]}])
+    app.post("groups/undo", restore=done["done"], unkeep=done["newly_kept"], reviews=done["reviews"])
+    assert counts()["2024-05"] == (0, 1)
+
+    app.post("settings", clean_order="desc")
+    assert [m["month"] for m in progress()["months"]] == months[::-1]
+    assert app.groups()["groups"][0]["day"] == "2024-08-01"
+
+
+def test_failed_group_is_not_counted_as_done(app, root):
+    burst(root)
+    app.scan()
+    items = app.groups()["groups"][0]["items"]
+    (root / items[1]["path"]).unlink()
+    result = app.post("groups/resolve", groups=[{"keep": [items[0]["id"]], "trash": [items[1]["id"]]}])
+    assert result["errors"] and result["reviews"] == []
 
 
 def test_live_photo_moves_as_one_but_real_video_does_not(app, root):

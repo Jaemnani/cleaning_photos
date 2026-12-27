@@ -8,6 +8,7 @@ import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
 
 import numpy as np
 
@@ -31,10 +32,15 @@ SCREENSHOT_LIMIT = 2  # 채팅·문서 캡처는 내용이 달라도 구도가 �
 _COPY_NAME = re.compile(r"\(\d+\)|copy|복사본|사본|_\d$| \d$", re.IGNORECASE)
 
 
-def _cluster_day(items: list[sqlite3.Row], limit: Threshold) -> list[list[int]]:
+_CLUSTER_FIELDS = ("phash", "colors", "taken_at", "date_source", "is_screenshot")
+
+
+@lru_cache(maxsize=20_000)  # 화면이 달마다 묶음을 요청하므로 바뀌지 않은 날은 다시 비교하지 않는다
+def _cluster_day(items: tuple[tuple, ...], limit: Threshold) -> list[list[int]]:
     """하루치 사진의 인덱스 묶음. 모든 구성원과 어느 정도 비슷해야 들어갈 수 있어서
     조금씩 다른 사진이 사슬처럼 이어져 하나로 뭉치는 것을 막는다."""
     n = len(items)
+    items = [dict(zip(_CLUSTER_FIELDS, values)) for values in items]
     hashes = np.frombuffer(b"".join(r["phash"] for r in items), dtype=np.uint64).reshape(n, 2)
     colors = np.frombuffer(b"".join(r["colors"] for r in items), dtype=np.uint8)
     colors = colors.reshape(n, 48).astype(np.int16)
@@ -104,7 +110,8 @@ def _rank(members: list[sqlite3.Row]) -> list[dict]:
 
 
 def build_groups(con: sqlite3.Connection, library_id: int, sensitivity: str = "normal",
-                 keep: int = 1, exact_only: bool = False) -> list[dict]:
+                 keep: int = 1, exact_only: bool = False,
+                 newest_first: bool = False) -> list[dict]:
     limit = SENSITIVITY[sensitivity]
     rows = con.execute("SELECT * FROM photos WHERE library_id = ? AND status = 'active' "
                        "AND date_source != '' ORDER BY taken_at, id", (library_id,)).fetchall()
@@ -122,7 +129,7 @@ def build_groups(con: sqlite3.Connection, library_id: int, sensitivity: str = "n
         else:
             by_day[head["taken_at"][:10]].append(members)
     for day_nodes in by_day.values():
-        for cluster in _cluster_day([m[0] for m in day_nodes], limit):
+        for cluster in _cluster_day(tuple(tuple(m[0][f] for f in _CLUSTER_FIELDS) for m in day_nodes), limit):
             groups.append([m for i in cluster for m in day_nodes[i]])
 
     result = []
@@ -141,5 +148,5 @@ def build_groups(con: sqlite3.Connection, library_id: int, sensitivity: str = "n
             "exact": len({m["sha256"] or m["id"] for m in members}) == 1,
             "items": ranked,
         })
-    result.sort(key=lambda g: (g["day"], g["items"][0]["row"]["taken_at"]), reverse=True)
+    result.sort(key=lambda g: (g["day"], g["items"][0]["row"]["taken_at"]), reverse=newest_first)
     return result

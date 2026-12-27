@@ -256,12 +256,16 @@ const dropCount = (groups) => groups.reduce((n, g) => n + [...g.keeps.values()].
 
 async function renderClean(view, token) {
   const query = { library_id: state.library, sensitivity: state.sensitivity, keep: state.keep, exact_only: state.exactOnly };
-  const first = await api("groups", { ...query, limit: 60 });
+  const progress = await api("progress", query);
   if (token !== renderToken) return;
   const c = clean = {
     token, query, groups: [], days: new Map(), current: null, busy: false,
-    total: first.total, removable: first.removable, bytes: first.removable_bytes,
-    waiting: [], finished: false,
+    months: progress.months,     // 정리 순서대로 놓인 { month, remaining, done }
+    order: progress.order, uncertain: progress.uncertain,
+    removable: progress.removable, bytes: progress.removable_bytes,
+    lo: 0, hi: -1,               // 목록에 불러온 달의 범위
+    epoch: 0,                    // 목록을 새로 만들 때마다 올려, 늦게 온 응답을 버린다
+    loading: null, filling: null, target: null,
     summary: el("span"), list: el("div", { class: "list" }), detail: el("section", { class: "detail", tabindex: -1, "aria-label": "크게 비교" }),
     head: el("div", { class: "detail-head" }), stage: el("div", { class: "stage" }),
     actions: el("div", { class: "actions" }),
@@ -272,8 +276,18 @@ async function renderClean(view, token) {
   const change = (key, read) => (event) => { state[key] = read(event.target); overrides.clear(); render(); };
   const exact = el("input", { type: "checkbox", onchange: change("exactOnly", (t) => t.checked) });
   exact.checked = state.exactOnly;
+  const remaining = sum(c.months, "remaining"), any = remaining + sum(c.months, "done") > 0;
+  if (any) buildTimeline(c);
   view.replaceChildren(
-    el("div", { class: "bar" }, c.summary, el("span", { class: "push" }), c.undo,
+    el("div", { class: "bar" }, c.summary, el("span", { class: "push" }),
+      el("div", { class: "segmented", role: "group", "aria-label": "정리 순서" }, [["asc", "과거부터"], ["desc", "최신부터"]].map(([value, label]) =>
+        el("button", { "aria-pressed": String(c.order === value), onclick: guard(async () => {
+          if (c.order === value) return;
+          await post("settings", { clean_order: value });
+          state.cleanMonth = null;
+          await render();
+        }) }, label))),
+      c.undo,
       el("details", { class: "settings" }, el("summary", {}, "설정"), el("div", {},
         el("label", {}, "비슷함 기준", el("select", { onchange: change("sensitivity", (t) => t.value) },
           option("strict", "엄격 (거의 같은 사진만)", state.sensitivity), option("normal", "보통", state.sensitivity),
@@ -286,54 +300,226 @@ async function renderClean(view, token) {
           await render();
         }) }, "검토한 묶음 다시 보기"),
         el("p", { class: "muted" }, "단축키: ← → 사진, ↑ ↓ 묶음, Space 남김/버림, Enter 결정, Z 되돌리기"))),
-      c.total > 0 && el("button", { onclick: guard(applyAll) }, "추천대로 모두 정리")),
-    c.total ? el("div", { class: "clean" }, c.list, c.detail)
-      : el("p", { class: "empty" }, "정리할 비슷한 사진이 없습니다."));
+      remaining > 0 && el("button", { onclick: guard(applyAll) }, "추천대로 모두 정리")),
+    any && c.timeline.node || "",
+    remaining ? el("div", { class: "clean" }, c.list, c.detail)
+      : el("p", { class: "empty" }, any ? "비슷한 사진을 모두 정리했습니다." : "정리할 비슷한 사진이 없습니다."));
   paintSummary();
-  if (!c.total) return;
+  if (any) drawTimeline();
+  if (!remaining) return;
 
   c.list.append(c.end);
   c.detail.append(c.head, c.stage, c.actions);
   followList(c);
-  accept(first);
-  await loadGroups(false);
+  // 화면을 다시 그릴 때는 보던 달에서, 처음 열 때는 순서상 아직 안 끝난 첫 달에서 시작한다
+  const left = c.months.filter((m) => m.remaining > 0);
+  await jump(left.find((m) => m.month === state.cleanMonth) ?? left[0]);
   if (clean !== c || token !== renderToken) return;
-  focusGroup(c.groups[0]);
   c.detail.focus();  // 방금 누른 버튼에 포커스가 남으면 Space, Enter가 그 버튼을 다시 누른다
 }
 
 const openGroups = () => clean.groups.filter((g) => !g.done);
+const monthOf = (group) => clean.months.find((m) => m.month === group.day.slice(0, 7));
 
-function accept(page) {
+/** 이미 불러온 달(lo~hi)의 바깥에서 정리할 묶음이 남은 다음 달의 위치 */
+function nextMonth(direction) {
   const c = clean;
-  // 정리하는 동안 서버 목록이 당겨지므로 이미 받은 묶음은 거른다
-  const known = new Set([...c.groups, ...c.waiting].flatMap((g) => g.items.map((p) => p.id)));
-  const fresh = page.groups.filter((g) => !g.items.some((p) => known.has(p.id)));
-  c.waiting.push(...fresh);
-  c.finished = !page.groups.length || c.waiting.length + openGroups().length >= page.total;
+  for (let i = direction > 0 ? c.hi + 1 : c.lo - 1; c.months[i]; i += direction) if (c.months[i].remaining > 0) return i;
+  return -1;
 }
-/** 하루가 중간에 잘리면 '이 날' 버튼이 일부만 처리하므로, 다 받은 날짜만 목록에 올린다. */
-function loadGroups(fetchFirst = true) {
-  const c = clean;
-  c.loading ??= (async () => {
-    try {
-      const splitDay = () => c.waiting.length > 0 && c.waiting[0].day === c.waiting.at(-1).day;
-      while (!c.finished && (fetchFirst || !c.waiting.length || splitDay())) {
-        fetchFirst = false;
-        const page = await api("groups", { ...c.query, offset: openGroups().length + c.waiting.length, limit: 60 });
-        if (clean !== c) return;
-        accept(page);
-      }
-      const last = c.waiting.at(-1)?.day;
-      const ready = c.finished ? c.waiting : c.waiting.filter((g) => g.day !== last);
-      c.waiting = c.finished ? [] : c.waiting.filter((g) => g.day === last);
-      ready.forEach(addGroup);
-    } finally { c.loading = null; }
+/** 목록은 달 단위로 불러온다. 하루가 잘리지 않아 '이 날' 버튼이 항상 하루 전체를 처리한다. */
+async function extend(direction) {
+  const c = clean, { epoch } = c;
+  if (c.loading) return c.loading.catch(() => {});
+  const i = nextMonth(direction);
+  if (i < 0) return;
+  const loading = c.loading = (async () => {
+    const { groups } = await api("groups", { ...c.query, month: c.months[i].month });
+    if (clean !== c || c.epoch !== epoch) return;
+    if (direction > 0) c.hi = i; else c.lo = i;
+    mountMonth(groups, direction);
   })();
-  return c.loading;
+  try { await loading; } finally { if (c.loading === loading) c.loading = null; }
+}
+/** 지금 묶음의 앞뒤가 비지 않게 이어서 불러온다. */
+function fill() {
+  const c = clean, { epoch } = c;
+  if (c.filling === epoch) return;
+  c.filling = epoch;
+  guard(async () => {
+    try {
+      while (clean === c && c.epoch === epoch) {
+        const open = openGroups(), at = open.indexOf(c.current);
+        if (at < 0) break;
+        if (at >= open.length - 8 && nextMonth(1) >= 0) await extend(1);
+        else if (at < 4 && nextMonth(-1) >= 0) await extend(-1);
+        else break;
+      }
+    } finally { if (c.filling === epoch) c.filling = null; }
+  })();
 }
 
-function addGroup(group) {
+function mountMonth(groups, direction) {
+  const c = clean;
+  // 정리한 뒤 남은 사진끼리 다시 묶일 수 있으므로 이미 받은 사진이 든 묶음은 거른다
+  const known = new Set(c.groups.flatMap((g) => g.items.map((p) => p.id)));
+  const fresh = groups.filter((g) => !g.items.some((p) => known.has(p.id)));
+  const before = c.list.scrollHeight;
+  const anchor = direction > 0 ? c.end : c.list.firstChild;
+  fresh.forEach((g) => addGroup(g, anchor));
+  c.groups = direction > 0 ? [...c.groups, ...fresh] : [...fresh, ...c.groups];
+  // 위에 끼워 넣은 만큼 밀어서 보던 자리를 지킨다
+  if (direction < 0) c.list.scrollTop += c.list.scrollHeight - before;
+}
+
+/** 그 달의 첫 묶음으로 이동한다. 떨어진 달이면 목록을 그 달부터 새로 만든다. */
+async function jump(month) {
+  const c = clean, i = c.months.indexOf(month);
+  c.target = null;
+  const loaded = openGroups().find((g) => monthOf(g) === month);
+  if (loaded) return focusGroup(loaded);
+  const epoch = ++c.epoch;
+  c.loading = null;
+  const { groups } = await api("groups", { ...c.query, month: month.month });
+  if (clean !== c || c.epoch !== epoch) return;
+  if (!groups.length) return render();  // 세어 둔 수와 어긋났으면 다시 센다
+  for (const day of c.days.values()) day.node.remove();
+  c.days.clear();
+  Object.assign(c, { groups: [], current: null, lo: i, hi: i });
+  mountMonth(groups, 1);
+  focusGroup(c.groups[0]);
+}
+
+// 전체 기간 타임라인. 정리 순서와 상관없이 왼쪽이 과거다.
+
+const monthLabel = (month) => `${month.slice(0, 4)}년 ${+month.slice(5)}월`;
+const binLabel = (bin) => bin.length > 1 ? `${monthLabel(bin[0].month)} ~ ${monthLabel(bin.at(-1).month)}` : monthLabel(bin[0].month);
+const sum = (months, key) => months.reduce((n, m) => n + m[key], 0);
+const binStatus = (bin) => {
+  const done = sum(bin, "done"), all = done + sum(bin, "remaining");
+  return `${binLabel(bin)}: ${all ? `${number(all)}묶음 중 ${number(done)}개 완료` : "정리할 묶음 없음"}`;
+};
+
+function buildTimeline(c) {
+  const t = c.timeline = {
+    now: el("strong"), bars: el("div", { class: "tl-bars" }), years: el("div", { class: "tl-years" }),
+    tip: el("div", { class: "tl-tip", hidden: true }), bins: [],
+  };
+  const plot = el("div", { class: "tl-plot", role: "slider", tabindex: 0, "aria-label": "전체 기간",
+    "aria-valuemin": 0, "aria-valuemax": c.months.length - 1 }, t.bars, t.years, t.tip);
+  t.plot = plot;
+  t.node = el("section", { class: "timeline" },
+    el("div", { class: "tl-head" }, t.now,
+      el("span", { class: "muted" }, el("i", { class: "key done" }), "완료", el("i", { class: "key" }), "남음"),
+      c.uncertain > 0 && el("span", { class: "muted", title: "촬영일 정보가 없어 파일 수정일을 썼습니다. 실제와 다른 달에 있을 수 있습니다." },
+        `날짜가 불확실한 사진 ${number(c.uncertain)}장`)), plot);
+
+  const binAt = (event) => {
+    const box = t.bars.getBoundingClientRect();
+    return t.bins[Math.max(0, Math.min(t.bins.length - 1, Math.floor((event.clientX - box.left) / box.width * t.bins.length)))];
+  };
+  plot.addEventListener("click", guard(async (event) => {
+    if (c.busy) return;
+    const { months } = binAt(event);
+    const month = c.months.find((m) => months.includes(m) && m.remaining > 0);
+    if (month) await jump(month);
+    else toast(`${binStatus(months)}`);
+  }));
+  plot.addEventListener("pointermove", (event) => {
+    if (event.pointerType === "touch") return;
+    t.tip.hidden = false;
+    t.tip.textContent = binStatus(binAt(event).months);
+    const width = plot.clientWidth, half = t.tip.offsetWidth / 2;
+    t.tip.style.left = `${Math.max(half, Math.min(width - half, event.clientX - plot.getBoundingClientRect().left))}px`;
+  });
+  plot.addEventListener("pointerleave", () => { t.tip.hidden = true; });
+
+  // 휠은 정리 순서대로 한 달씩. 빠르게 돌리는 동안에는 표시만 옮기고 멈추면 불러온다
+  let turned = 0;
+  const travel = (direction, ordered = c.months) => {
+    if (c.busy || !c.current) return;
+    let i = ordered.indexOf(c.target ?? monthOf(c.current)) + direction;
+    while (ordered[i] && !ordered[i].remaining) i += direction;
+    if (!ordered[i]) return;
+    c.target = ordered[i];
+    markTimeline();
+    clearTimeout(c.travel);
+    c.travel = setTimeout(guard(async () => { if (clean === c && c.target) await jump(c.target); }), 180);
+  };
+  plot.addEventListener("wheel", (event) => {
+    if (event.ctrlKey) return;
+    event.preventDefault();
+    const move = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+    turned += move * (event.deltaMode === 1 ? 20 : 1);
+    if (Math.abs(turned) < 60) return;
+    travel(Math.sign(turned));
+    turned = 0;
+  }, { passive: false });
+  plot.addEventListener("keydown", (event) => {
+    const by = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
+    if (!by) return;
+    event.preventDefault();
+    event.stopPropagation();
+    travel(by, chronological(c));
+  });
+  new ResizeObserver(() => { if (clean === c) drawTimeline(); }).observe(plot);
+}
+
+const chronological = (c) => c.order === "asc" ? c.months : [...c.months].reverse();
+
+/** 막대가 누를 수 있는 너비보다 얇아지면 3개월, 6개월, 1년… 단위로 묶는다. */
+function drawTimeline() {
+  const c = clean, t = c.timeline, months = chronological(c);
+  const width = t.bars.clientWidth, least = matchMedia("(max-width: 900px)").matches ? 12 : 5;
+  const size = [1, 3, 6, 12, 24, 60].find((n) => width / (Math.ceil(months.length / n) + 1) >= least) ?? 120;
+  // 묶을 때는 1월, 4월처럼 달력에 맞춰 끊는다
+  const slot = (m) => Math.floor((+m.month.slice(0, 4) * 12 + +m.month.slice(5) - 1) / size);
+  t.bins = [];
+  for (const m of months) {
+    if (t.bins.at(-1)?.slot !== slot(m)) t.bins.push({ slot: slot(m), months: [] });
+    t.bins.at(-1).months.push(m);
+  }
+  const labels = [];
+  let last = -Infinity;
+  t.bins.forEach(({ months: [first] }, i) => {
+    const x = i / t.bins.length * width, year = first.month.slice(0, 4);
+    const starts = !i || t.bins[i - 1].months[0].month.slice(0, 4) !== year;
+    if (starts && x - last >= 44 && width - x >= 32) {
+      labels.push(el("span", { style: `left:${i / t.bins.length * 100}%` }, year));
+      last = x;
+    }
+  });
+  t.years.replaceChildren(...labels);
+  t.bars.replaceChildren(...t.bins.map((bin) => {
+    bin.fill = el("i");
+    bin.bar = el("div", {}, bin.fill);
+    return bin.node = el("div", { class: "tl-bin" }, bin.bar);
+  }));
+  paintTimeline();
+}
+function paintTimeline() {
+  const { bins } = clean.timeline;
+  const counts = bins.map(({ months }) => [sum(months, "done"), sum(months, "remaining")]);
+  const top = Math.max(1, ...counts.map(([a, b]) => a + b));
+  bins.forEach(({ bar, fill }, i) => {
+    const [done, remaining] = counts[i], all = done + remaining;
+    bar.style.height = all ? `${Math.max(8, all / top * 100)}%` : "0";
+    fill.style.height = all ? `${done / all * 100}%` : "0";
+  });
+  markTimeline();
+}
+/** 목록에서 넘기든 타임라인에서 넘기든 같은 달을 가리킨다. */
+function markTimeline() {
+  const c = clean, t = c.timeline;
+  const month = c.target ?? (c.current && !c.current.done ? monthOf(c.current) : null);
+  for (const bin of t.bins) bin.node.classList.toggle("now", bin.months.includes(month));
+  t.now.textContent = month ? `지금 ${binStatus([month])}` : "모두 정리했습니다";
+  if (!month) return;
+  t.plot.setAttribute("aria-valuenow", chronological(c).indexOf(month));
+  t.plot.setAttribute("aria-valuetext", binStatus([month]));
+}
+
+function addGroup(group, anchor) {
   const c = clean;
   let day = c.days.get(group.day);
   if (!day) {
@@ -341,7 +527,7 @@ function addGroup(group) {
     const head = el("div", { class: "day-head" }, el("h2", {}, longDay(group.day)), button);
     day = { groups: [], button, head, node: el("section", { class: "day" }, head) };
     c.days.set(group.day, day);
-    c.end.before(day.node);
+    anchor.before(day.node);
   }
   group.keeps = new Map(group.items.map((p) => [p.id, overrides.get(p.id) ?? p.keep]));
   group.tiles = group.items.map((photo, index) => pickTile(group, index));
@@ -356,7 +542,6 @@ function addGroup(group) {
   followStrip(group);
   day.groups.push(group);
   day.node.append(group.node);
-  c.groups.push(group);
   paintGroup(group);
 }
 
@@ -395,8 +580,13 @@ function paintGroup(group) {
 }
 function paintSummary() {
   const c = clean;
-  c.summary.textContent = c.total
-    ? `남은 묶음 ${number(c.total)}개. 추천대로 하면 ${number(c.removable)}장, ${bytes(c.bytes)}를 줄입니다.` : "";
+  const all = chronological(c), done = sum(all, "done"), total = done + sum(all, "remaining");
+  c.summary.replaceChildren(...(total ? [
+    el("strong", {}, `${monthLabel(all[0].month)} ~ ${monthLabel(all.at(-1).month)}`),
+    // 하나라도 남았으면 100%로 올림하지 않는다
+    ` 묶음 ${number(total)}개 중 ${number(done)}개 완료 (${Math.floor(done / total * 100)}%)`,
+    c.removable ? el("span", { class: "muted saving" }, ` 추천대로 하면 ${number(c.removable)}장, ${bytes(c.bytes)} 감소`) : "",
+  ] : []));
   c.undo.disabled = !undoStack.length;
 }
 
@@ -411,7 +601,10 @@ function focusGroup(group, index = group.index, align = { row: true, strip: true
   if (align.row) c.list.scrollTop = dockTop(group);
   if (align.strip) alignStrip(group);
   paintDetail();
-  if (!c.finished && c.groups.indexOf(group) >= c.groups.length - 8) guard(() => loadGroups())();
+  c.target = null;
+  state.cleanMonth = group.day.slice(0, 7);
+  markTimeline();
+  fill();
 }
 
 const onFrame = (fn) => {
@@ -545,18 +738,25 @@ async function step(direction) {
   const at = c.groups.indexOf(c.current);
   const seek = () => direction > 0
     ? c.groups.slice(at + 1).find((g) => !g.done) : c.groups.slice(0, at).findLast((g) => !g.done);
-  while (direction > 0 && !seek() && !c.finished) {
-    await loadGroups();
+  while (!seek() && nextMonth(direction) >= 0) {
+    await extend(direction);
     if (clean !== c) return;
   }
-  const next = seek() ?? (direction > 0 || c.current.done ? openGroups()[0] : null);
-  if (next) focusGroup(next);
-  else if (c.current.done) await render();
+  const next = seek();
+  if (next) return focusGroup(next);
+  if (direction < 0 && !c.current.done) return;
+  const month = c.months.find((m) => m.remaining > 0);
+  if (month) await jump(month);
+  else await render();
 }
 
 const tally = (groups, sign) => {
   const drops = groups.flatMap((g) => g.items.filter((p) => !p.keep));
-  clean.total += sign * groups.length;
+  for (const g of groups) {
+    const month = monthOf(g);
+    month.remaining = Math.max(0, month.remaining + sign);
+    month.done = Math.max(0, month.done - sign);
+  }
   clean.removable += sign * drops.length;
   clean.bytes += sign * drops.reduce((sum, p) => sum + p.size, 0);
 };
@@ -569,15 +769,16 @@ async function resolve(groups) {
     ? `한 장도 남지 않는 묶음이 ${empty}개 있습니다. 계속할까요?` : "이 묶음의 사진을 한 장도 남기지 않습니다. 계속할까요?")) return;
   c.busy = true;
   try {
-    const pick = (value) => groups.flatMap((g) => [...g.keeps].filter(([, k]) => k === value).map(([id]) => id));
-    const result = await post("groups/resolve", { keep: pick(true), trash: pick(false) });
-    undoStack.push({ token: c.token, groups, restore: result.done, unkeep: result.newly_kept });
+    const pick = (g, value) => [...g.keeps].filter(([, k]) => k === value).map(([id]) => id);
+    const result = await post("groups/resolve", { groups: groups.map((g) => ({ keep: pick(g, true), trash: pick(g, false) })) });
+    undoStack.push({ token: c.token, groups, restore: result.done, unkeep: result.newly_kept, reviews: result.reviews });
     for (const id of groups.flatMap((g) => [...g.keeps.keys()])) overrides.delete(id);
     if (clean !== c || c.token !== renderToken) return;
     if (result.errors.length) { report(result, "휴지통으로 옮겼습니다"); return await render(); }
     for (const g of groups) { g.done = true; paintGroup(g); }
     tally(groups, -1);
     paintSummary();
+    paintTimeline();
     if (c.current.done) await step(1);
     c.detail.focus();
   } finally { c.busy = false; }
@@ -589,18 +790,21 @@ async function undo() {
   c.busy = true;
   try {
     const last = undoStack.pop();
-    const result = await post("groups/undo", { restore: last.restore, unkeep: last.unkeep });
+    const result = await post("groups/undo", { restore: last.restore, unkeep: last.unkeep, reviews: last.reviews });
     toast(result.errors.length ? `${result.errors.length}장은 되돌리지 못했습니다: ${result.errors[0].message}` : "되돌렸습니다");
     if (clean !== c || c.token !== renderToken) return;
     if (last.token !== c.token || !last.groups || result.errors.length) return await render();
+    const here = last.groups.every((g) => c.groups.includes(g));  // 그 사이 다른 달로 옮겨 갔으면 목록에 없다
     for (const g of last.groups) {
       g.done = false;
       for (const [id, keep] of g.keeps) overrides.set(id, keep);
-      paintGroup(g);
+      if (here) paintGroup(g);
     }
     tally(last.groups, 1);
     paintSummary();
-    focusGroup(last.groups[0]);
+    paintTimeline();
+    if (here) focusGroup(last.groups[0]);
+    else await jump(monthOf(last.groups[0]));
     c.detail.focus();
   } finally { c.busy = false; }
 }
@@ -612,7 +816,7 @@ async function applyAll() {
   try {
     const pick = (value) => [...overrides].filter(([, keep]) => keep === value).map(([id]) => id);
     const result = await post("groups/resolve-all", { ...c.query, override_keep: pick(true), override_trash: pick(false) });
-    undoStack.push({ restore: result.done, unkeep: result.newly_kept });
+    undoStack.push({ restore: result.done, unkeep: result.newly_kept, reviews: result.reviews });
     report(result, "휴지통으로 옮겼습니다");
     overrides.clear();
     await render();
@@ -735,7 +939,7 @@ $("#picker-ok").onclick = guard(async () => {
 // ---------------------------------------------------------------- 스캔과 전체 화면
 
 function switchLibrary(id) {
-  Object.assign(state, { library: id, tag: null, bucket: null });
+  Object.assign(state, { library: id, tag: null, bucket: null, cleanMonth: null });
   selected.clear();
   overrides.clear();
   undoStack.length = 0;
