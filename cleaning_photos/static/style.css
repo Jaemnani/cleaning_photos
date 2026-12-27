@@ -167,7 +167,10 @@ dialog::backdrop { background: #000a; }
 @media (max-width: 900px) {
   body.fit .library { display: none; }
   body.fit main { padding: 10px 12px; }
-  body.fit .bar { gap: 6px; font-size: 13px; }
+  body.fit header { padding: 4px 12px; }
+  body.fit .bar { gap: 4px; margin-bottom: 8px; font-size: 12px; }
+  body.fit .bar button, .settings summary { padding: 5px 8px; }
+  .tl-head span:has(.key), .detail-head { display: none; }
   .bar .push:empty { display: none; }
   .saving { display: none; }
   .timeline { margin-bottom: 8px; padding: 6px 8px 0; }
