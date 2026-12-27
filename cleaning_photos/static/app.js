@@ -244,8 +244,10 @@ async function renderBrowse(view, token) {
 }
 
 // ---------------------------------------------------------------- 정리
-// 왼쪽은 날짜별 묶음 목록, 오른쪽은 고정된 큰 사진과 그 아래로 스크롤되는 묶음 줄(feed)이다.
-// 지금 고른 묶음은 항상 feed의 맨 위에, 고른 사진은 그 줄의 가운데에 붙는다.
+// 왼쪽은 날짜별 묶음 목록, 오른쪽은 고른 사진의 크게 보기다.
+// 목록을 위아래로 스크롤하면 맨 위에 온 묶음이, 줄을 좌우로 스크롤하면 그 줄의 사진이 선택된다.
+
+const STEP = 118;                // 썸네일 한 칸(110px + 간격)의 너비
 
 const undoStack = [];            // { token, groups, restore, unkeep }
 let clean = null;                // 지금 떠 있는 정리 화면
@@ -262,8 +264,8 @@ async function renderClean(view, token) {
     waiting: [], finished: false,
     summary: el("span"), list: el("div", { class: "list" }), detail: el("section", { class: "detail", tabindex: -1, "aria-label": "크게 비교" }),
     head: el("div", { class: "detail-head" }), stage: el("div", { class: "stage" }),
-    caption: el("div", { class: "muted caption" }), actions: el("div", { class: "actions" }),
-    feed: el("div", { class: "feed" }),
+    actions: el("div", { class: "actions" }),
+    end: el("div", { class: "list-end" }),  // 마지막 묶음도 맨 위까지 올라올 수 있게 하는 여백
     undo: el("button", { onclick: guard(undo), title: "Z" }, "되돌리기"),
   };
   const option = (value, label, now) => el("option", { value, selected: String(now) === String(value) }, label);
@@ -290,22 +292,14 @@ async function renderClean(view, token) {
   paintSummary();
   if (!c.total) return;
 
-  const sentinel = el("div", { style: "height:1px" });
-  c.list.append(sentinel);
-  c.feed.append(el("div", { class: "feed-end" }));  // 마지막 묶음도 맨 위까지 올라올 수 있게 하는 여백
-  c.detail.append(c.head, c.stage, c.caption, c.actions, c.feed);
-  followFeed(c);
+  c.list.append(c.end);
+  c.detail.append(c.head, c.stage, c.actions);
+  followList(c);
   accept(first);
   await loadGroups(false);
   if (clean !== c || token !== renderToken) return;
   focusGroup(c.groups[0]);
   c.detail.focus();  // 방금 누른 버튼에 포커스가 남으면 Space, Enter가 그 버튼을 다시 누른다
-  const observer = new IntersectionObserver(guard(async () => {
-    // 좁은 화면에서는 목록이 숨겨져 있고, 이때는 focusGroup이 이어서 불러온다
-    while (clean === c && !c.finished && c.list.offsetParent && sentinel.getBoundingClientRect().top < innerHeight + 600) await loadGroups();
-    if (clean !== c || c.finished) observer.disconnect();
-  }), { root: c.list, rootMargin: "600px" });
-  observer.observe(sentinel);
 }
 
 const openGroups = () => clean.groups.filter((g) => !g.done);
@@ -344,22 +338,22 @@ function addGroup(group) {
   let day = c.days.get(group.day);
   if (!day) {
     const button = el("button", { onclick: guard(() => resolve(day.groups.filter((g) => !g.done))) });
-    day = { groups: [], button, node: el("section", { class: "day" },
-      el("div", { class: "day-head" }, el("h2", {}, longDay(group.day)), button)) };
+    const head = el("div", { class: "day-head" }, el("h2", {}, longDay(group.day)), button);
+    day = { groups: [], button, head, node: el("section", { class: "day" }, head) };
     c.days.set(group.day, day);
-    c.list.lastChild.before(day.node);
+    c.end.before(day.node);
   }
   group.keeps = new Map(group.items.map((p) => [p.id, overrides.get(p.id) ?? p.keep]));
   group.tiles = group.items.map((photo, index) => pickTile(group, index));
-  group.node = el("div", { class: "strip" }, group.tiles.map((t) => t.node));
   group.index = 0;
-  group.rowTiles = group.items.map((photo, index) => pickTile(group, index));
-  group.strip = el("div", { class: "strip" }, group.rowTiles.map((t) => t.node));
-  group.count = el("span", { class: "muted" });
-  group.row = el("div", { class: "row" },
-    el("div", { class: "row-head" }, el("strong", {}, longDay(group.day)), group.count), group.strip);
+  group.head = day.head;
+  // 스크롤 폭은 사진 수만큼 두고, 보이는 창은 sticky로 고정한 채 안쪽 줄(reel)만 직접 민다.
+  // 그래서 줄이 끝까지 밀린 뒤에도 스크롤이 남아 선택 위치가 오른쪽으로 이동한다.
+  group.reel = el("div", { class: "reel" }, group.tiles.map((t) => t.node));
+  group.node = el("div", { class: "strip", style: `--step:${STEP}px;--extra:${(group.items.length - 1) * STEP}px` },
+    el("div", { class: "track" }, group.items.map((_, i) => el("i", { class: "stop", style: `left:${i * STEP}px` })),
+      el("div", { class: "window" }, group.reel)));
   followStrip(group);
-  c.feed.lastChild.before(group.row);
   day.groups.push(group);
   day.node.append(group.node);
   c.groups.push(group);
@@ -392,13 +386,7 @@ function paintGroup(group) {
   const c = clean;
   group.node.classList.toggle("current", c.current === group);
   group.node.hidden = Boolean(group.done);
-  group.row.classList.toggle("current", c.current === group);
-  group.row.hidden = Boolean(group.done);
-  for (const tiles of [group.tiles, group.rowTiles]) {
-    tiles.forEach((t, i) => t.paint(c.current === group && group.index === i));
-  }
-  const dropped = dropCount([group]);
-  group.count.textContent = `${group.exact ? "같은 파일" : "비슷한 사진"} ${group.items.length}장 중 ${group.items.length - dropped}장 남김`;
+  group.tiles.forEach((t, i) => t.paint(c.current === group && group.index === i));
   const day = c.days.get(group.day);
   const left = day.groups.filter((g) => !g.done);
   day.node.hidden = !left.length;
@@ -420,9 +408,8 @@ function focusGroup(group, index = group.index, align = { row: true, strip: true
   photos = group.items;
   if (before && before !== group) paintGroup(before);
   paintGroup(group);
-  if (c.list.offsetParent) group.node.scrollIntoView({ block: "nearest" });
-  if (align.row) c.feed.scrollTop = group.row.offsetTop;
-  if (align.strip) centerStrip(group);
+  if (align.row) c.list.scrollTop = dockTop(group);
+  if (align.strip) alignStrip(group);
   paintDetail();
   if (!c.finished && c.groups.indexOf(group) >= c.groups.length - 8) guard(() => loadGroups())();
 }
@@ -442,50 +429,68 @@ function onScrollEnd(node, fn) {
   node.addEventListener("scroll", () => { clearTimeout(timer); timer = setTimeout(fn, 180); });
 }
 
+/** 이 묶음이 맨 위(붙어 있는 날짜 줄 바로 아래)에 오는 스크롤 위치 */
+const dockTop = (group) => group.node.offsetTop - group.head.offsetHeight;
+
 /** 세로: 지금 줄이 30% 넘게 밀려 올라가면 다음 묶음으로 넘어가고, 멈추면 그 줄이 맨 위에 붙는다. */
-function followFeed(c) {
-  const { feed, stage } = c;
+function followList(c) {
+  const { list, stage } = c;
   let lastTop = 0;
   const track = () => {
     if (clean !== c || !c.current) return;
-    const top = feed.scrollTop;
+    const top = list.scrollTop;
     if (Math.abs(top - lastTop) < 1) return;
     const edge = top > lastTop ? 0.3 : 0.7;
     lastTop = top;
     const open = openGroups();
-    const next = open.find((g) => g.row.offsetTop + g.row.offsetHeight * edge > top) ?? open.at(-1);
+    const next = open.find((g, i) => {
+      const from = dockTop(g), to = open[i + 1] ? dockTop(open[i + 1]) : from + g.node.offsetHeight;
+      return from + (to - from) * edge > top;
+    }) ?? open.at(-1);
     if (next && next !== c.current) focusGroup(next, next.index, { strip: true });
   };
-  feed.addEventListener("scroll", onFrame(track));
-  onScrollEnd(feed, () => {
+  list.addEventListener("scroll", onFrame(track));
+  onScrollEnd(list, (event) => {
+    if (event && event.target !== list) return;
     track();  // scrollend는 예약된 track보다 먼저 올 수 있다
     if (clean !== c || !c.current || c.current.done) return;
-    const target = c.current.row.offsetTop;
-    if (Math.abs(feed.scrollTop - target) > 1) feed.scrollTo({ top: target, behavior: "smooth" });
+    const target = dockTop(c.current);
+    if (Math.abs(list.scrollTop - target) > 1) list.scrollTo({ top: target, behavior: "smooth" });
   });
   // 큰 사진 위에서 휠을 돌려도 같은 동작을 한다
+  let sideways = 0;
   stage.addEventListener("wheel", (event) => {
-    if (!c.current || event.ctrlKey) return;
+    const group = c.current;
+    if (!group || event.ctrlKey) return;
     event.preventDefault();
     const unit = event.deltaMode === 1 ? 20 : 1;
     const [x, y] = event.shiftKey && !event.deltaX ? [event.deltaY, 0] : [event.deltaX, event.deltaY];
-    if (Math.abs(x) > Math.abs(y)) c.current.strip.scrollBy({ left: x * unit });
-    else feed.scrollBy({ top: y * unit });
+    if (Math.abs(x) <= Math.abs(y)) return list.scrollBy({ top: y * unit });
+    sideways += x * unit;  // 트랙패드는 잘게 나눠 보내므로 모아서 한 칸씩 옮긴다
+    if (Math.abs(sideways) < 60) return;
+    const index = group.index + Math.sign(sideways);
+    sideways = 0;
+    if (group.items[index]) focusGroup(group, index);
   }, { passive: false });
   new ResizeObserver(() => {
     if (clean !== c || !c.current || c.current.done) return;
-    feed.scrollTop = c.current.row.offsetTop;
-    centerStrip(c.current);
-  }).observe(feed);
+    openGroups().forEach(placeReel);
+    list.scrollTop = dockTop(c.current);
+    alignStrip(c.current);
+  }).observe(list);
 }
 
-function centerStrip({ strip, rowTiles, index }) {
-  const { node } = rowTiles[index];
-  strip.scrollLeft = node.offsetLeft + node.offsetWidth / 2 - strip.clientWidth / 2;
+function placeReel({ node, reel }) {
+  const room = Math.max(0, reel.scrollWidth - reel.parentNode.clientWidth);
+  reel.style.transform = `translateX(${-Math.min(node.scrollLeft, room)}px)`;
 }
-/** 가로: 줄의 가운데에 온 사진이 선택된다. 칸 맞춤은 CSS scroll-snap이 한다. */
+function alignStrip(group) {
+  group.node.scrollLeft = group.index * STEP;
+  placeReel(group);
+}
+/** 가로: 스크롤 한 칸이 사진 한 장이다. 칸 맞춤은 CSS scroll-snap이 한다. */
 function followStrip(group) {
-  const { strip } = group;
+  const strip = group.node;
   let touched = false;  // 화면 배치 때문에 생긴 스크롤로 다른 묶음이 선택되지 않게 한다
   for (const type of ["wheel", "pointerdown", "touchstart"]) {
     strip.addEventListener(type, (event) => {
@@ -493,10 +498,10 @@ function followStrip(group) {
     }, { passive: true });
   }
   strip.addEventListener("scroll", onFrame(() => {
-    if (!clean || group.done || !strip.isConnected || (clean.current !== group && !touched)) return;
-    const center = strip.scrollLeft + strip.clientWidth / 2;
-    const gap = ({ node }) => Math.abs(node.offsetLeft + node.offsetWidth / 2 - center);
-    const index = group.rowTiles.reduce((best, t, i, all) => gap(t) < gap(all[best]) ? i : best, 0);
+    if (!clean || group.done || !strip.isConnected) return;
+    placeReel(group);
+    if (clean.current !== group && !touched) return;
+    const index = Math.max(0, Math.min(group.items.length - 1, Math.round(strip.scrollLeft / STEP)));
     if (clean.current !== group) focusGroup(group, index, { row: true });
     else if (index !== group.index) focusGroup(group, index, {});
   }));
@@ -522,12 +527,12 @@ function paintDetail() {
   }
   c.stage.classList.toggle("keep", kept);
   c.head.replaceChildren(
-    el("strong", {}, `${ids.length}장 중 ${group.index + 1}번째`),
-    photo.reasons.length > 0 && el("span", {}, photo.reasons.join(", ")) || "",
-    el("button", { class: `keep-toggle ${kept ? "keep" : ""}`, "aria-pressed": String(kept),
-      onclick: () => setKeep(group, [photo.id], !kept) }, kept ? "남김" : "버림"));
-  c.caption.textContent = [photo.path, photo.taken_at.slice(11), photo.width && `${photo.width}×${photo.height}`, bytes(photo.size), badge(photo)].filter(Boolean).join(" · ");
+    el("strong", {}, `${group.exact ? "같은 파일" : "비슷한 사진"} ${ids.length}장 중 ${group.index + 1}번째`),
+    el("span", { class: "muted caption" }, [photo.path, photo.taken_at.slice(11), photo.width && `${photo.width}×${photo.height}`, bytes(photo.size), badge(photo)].filter(Boolean).join(" · ")),
+    ...(photo.reasons.length ? [el("span", {}, photo.reasons.join(", "))] : []));
   c.actions.replaceChildren(
+    el("button", { class: `keep-toggle ${kept ? "keep" : ""}`, "aria-pressed": String(kept),
+      onclick: () => setKeep(group, [photo.id], !kept) }, kept ? "남김" : "버림"),
     el("button", { class: "danger", onclick: () => setKeep(group, ids, false) }, "전부 버림"),
     el("button", { onclick: () => setKeep(group, ids, true) }, "전부 남김"),
     el("button", { class: "primary push", onclick: guard(() => resolve([group])) },
