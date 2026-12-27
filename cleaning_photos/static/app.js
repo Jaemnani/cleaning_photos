@@ -187,12 +187,12 @@ async function renderBrowse(view, token) {
     periods.map((p) => item(bucketLabel(p.bucket), p.count, state.bucket === p.bucket, { bucket: p.bucket })));
   const content = el("section");
   const sentinel = el("div", { style: "height:1px" });
-  view.replaceChildren(el("div", { class: "browse" }, side, el("div", {}, content, sentinel)),
+  view.replaceChildren(el("div", { class: "browse" }, side, el("div", { class: "photos" }, content, sentinel)),
     el("datalist", { id: "tag-names" }, tags.map((t) => el("option", { value: t.name }))));
 
   photos = [];
   if (!periods.length) {
-    content.append(el("p", { class: "muted" }, "표시할 사진이 없습니다. 폴더에 사진을 추가했다면 다시 스캔하세요."));
+    content.append(el("p", { class: "muted none" }, "표시할 사진이 없습니다. 폴더에 사진을 추가했다면 다시 스캔하세요."));
     return;
   }
   const counts = new Map(periods.map((p) => [p.bucket, p.count]));
@@ -622,8 +622,8 @@ function onScrollEnd(node, fn) {
   node.addEventListener("scroll", () => { clearTimeout(timer); timer = setTimeout(fn, 180); });
 }
 
-/** 이 묶음이 맨 위(붙어 있는 날짜 줄 바로 아래)에 오는 스크롤 위치 */
-const dockTop = (group) => group.node.offsetTop - group.head.offsetHeight;
+/** 이 묶음이 맨 위(붙어 있는 날짜 줄에서 8px 아래)에 오는 스크롤 위치 */
+const dockTop = (group) => group.node.offsetTop - group.head.offsetHeight - 8;
 
 /** 세로: 지금 줄이 30% 넘게 밀려 올라가면 다음 묶음으로 넘어가고, 멈추면 그 줄이 맨 위에 붙는다. */
 function followList(c) {
@@ -868,7 +868,7 @@ async function renderTrash(view, token) {
       el("span", {}, items.length ? `${number(items.length)}장, ${bytes(items.reduce((s, p) => s + p.size, 0))}. 비우기 전까지는 디스크 공간이 줄지 않습니다.` : "휴지통이 비어 있습니다."),
       items.length > 0 && el("button", { class: "push", onclick: guard(() => restore(ids)) }, "모두 복원"),
       items.length > 0 && el("button", { class: "danger", onclick: guard(() => purge(ids)) }, "휴지통 비우기")),
-    el("div", { class: "grid" }, items.map(tile)));
+    items.length > 0 && el("div", { class: "photos loose" }, el("div", { class: "grid" }, items.map(tile))) || "");
 }
 
 // ---------------------------------------------------------------- 크게 보기
