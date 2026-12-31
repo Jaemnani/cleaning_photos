@@ -36,8 +36,8 @@ PC가 켜져 있어야 합니다. NAS에서 실행했다면 `http://NAS주소:84
 
 **PC에서**: NAS의 사진 폴더를 네트워크 드라이브(SMB)로 연결하고 그 경로를 추가합니다.
 
-첫 스캔은 원본을 모두 네트워크로 읽습니다. 도중에 멈추거나 연결이 끊겨도 끝낸 사진은 저장되며, 다시 스캔하면 이어서 합니다.
-사진이 수만 장이면 아래처럼 NAS에서 실행하는 편이 빠릅니다.
+첫 스캔은 사진마다 촬영 정보와 카메라가 넣어 둔 작은 미리보기만 읽습니다. 그다음 비슷한 묶음에 든 사진만 원본을 읽어 비교하고,
+정리 화면에서 여는 달을 먼저 처리합니다. 미리보기가 없는 사진(스크린샷, 메신저로 받은 사진 등)은 원본을 읽습니다. 도중에 멈추거나 연결이 끊겨도 끝낸 사진은 저장되며, 다시 스캔하면 이어서 합니다.
 
 **NAS에서** (Container Manager / Docker): 저장소를 NAS에 두고 `.env`를 만든 뒤 실행합니다.
 
@@ -133,5 +133,5 @@ pip install -e ".[dev]"
 pytest
 ```
 
-- `media.py` 파일 분석, `scanner.py` 색인, `grouping.py` 묶기와 추천, `trash.py` 파일 이동, `archive.py` ZIP 다운로드, `app.py` API, `static/` 화면
+- `media.py` 파일 분석, `peek.py` 일부만 읽기, `scanner.py` 색인, `grouping.py` 묶기와 추천, `trash.py` 파일 이동, `archive.py` ZIP 다운로드, `app.py` API, `static/` 화면
 - 얼굴 인식이나 사물 태그를 추가한다면 `media.analyze_photo`에서 `Analysis.tags`에 넣으면 됩니다.

@@ -84,13 +84,39 @@ function report(result, verb) {
     (failed ? `. ${number(failed)}장은 실패: ${result.errors[0].message}` : ""));
 }
 
+const thumbUrl = (photo) => `/api/photos/${photo.id}/thumb?v=${photo.version}${photo.rough ? "r" : ""}`;
+// 카메라가 넣어 둔 작은 미리보기로 만든 썸네일은 흐리다. 화면에 머무는 것만 원본으로 다시 만들고,
+// 빠르게 지나친 것은 원본을 받지 않는다.
+const blurry = new Map();        // 화면에 보이는 흐린 썸네일: img -> 사진
+let sharpening = 0;
+const blurryWatch = new IntersectionObserver((entries) => {
+  for (const { target, isIntersecting } of entries) {
+    if (isIntersecting) blurry.set(target, target.photo); else blurry.delete(target);
+  }
+  clearTimeout(blurryWatch.timer);
+  blurryWatch.timer = setTimeout(sharpen, 400);
+});
+function sharpen() {
+  for (const [img, photo] of blurry) {
+    if (sharpening >= 3) return;
+    blurry.delete(img);
+    blurryWatch.unobserve(img);
+    if (!img.isConnected) continue;
+    sharpening++;
+    const sharp = new Image();
+    sharp.onload = () => { photo.rough = false; img.src = sharp.src; };
+    for (const type of ["load", "error"]) sharp.addEventListener(type, () => { sharpening--; sharpen(); });
+    sharp.src = `/api/photos/${photo.id}/thumb?v=${photo.version}&sharp=1`;
+  }
+}
 function image(photo) {
   const fallback = () => el("span", { class: "noimg" }, fileName(photo));
   if (photo.error) return fallback();
   const img = el("img", {
-    src: `/api/photos/${photo.id}/thumb?v=${photo.version}`, loading: "lazy", alt: fileName(photo),
+    src: thumbUrl(photo), loading: "lazy", alt: fileName(photo),
   });
   img.addEventListener("error", () => img.replaceWith(fallback()));
+  if (photo.rough && state.tab === "browse") { img.photo = photo; blurryWatch.observe(img); }
   return img;
 }
 function badge(photo) {
@@ -366,6 +392,7 @@ async function renderClean(view, token) {
     summary: el("span"), list: el("div", { class: "list" }), detail: el("section", { class: "detail", tabindex: -1, "aria-label": "크게 비교" }),
     head: el("div", { class: "detail-head" }), stage: el("div", { class: "stage" }),
     actions: el("div", { class: "actions" }),
+    loader: el("p", { class: "muted loader", role: "status" }),
     end: el("div", { class: "list-end" }),  // 마지막 묶음도 맨 위까지 올라올 수 있게 하는 여백
     undo: el("button", { onclick: guard(undo) }, "되돌리기", hint("Z")),
     apply: el("button", { class: "primary", onclick: guard(() => resolve([...reviewed.values()])) }),
@@ -435,6 +462,23 @@ function nextMonth(direction) {
   for (let i = direction > 0 ? c.hi + 1 : c.lo - 1; c.months[i]; i += direction) if (c.months[i].remaining > 0) return i;
   return -1;
 }
+/** 한 달의 묶음. 아직 원본을 읽지 않은 달이면 서버가 먼저 읽는 동안 남은 장수를 보여주며 기다린다. */
+async function fetchMonth(c, { month }, alive) {
+  try {
+    for (;;) {
+      const { groups, waiting } = await api("groups", { ...c.query, month });
+      if (!waiting || !alive()) return groups;
+      for (let left = waiting; left > 0 && alive();) {
+        c.loader.textContent = `${monthLabel(month)} 원본을 읽어 비교하는 중입니다. ${number(left)}장 남았습니다.`;
+        c.end.before(c.loader);
+        await new Promise((done) => setTimeout(done, 600));
+        const status = await api("refining");
+        if (status.error) throw new Error(status.error);
+        left = status.left;
+      }
+    }
+  } finally { if (alive()) c.loader.remove(); }
+}
 /** 목록은 달 단위로 불러온다. 하루가 잘리지 않아 '이 날' 버튼이 항상 하루 전체를 처리한다. */
 async function extend(direction) {
   const c = clean, { epoch } = c;
@@ -442,7 +486,7 @@ async function extend(direction) {
   const i = nextMonth(direction);
   if (i < 0) return;
   const loading = c.loading = (async () => {
-    const { groups } = await api("groups", { ...c.query, month: c.months[i].month });
+    const groups = await fetchMonth(c, c.months[i], () => clean === c && c.epoch === epoch);
     if (clean !== c || c.epoch !== epoch) return;
     if (direction > 0) c.hi = i; else c.lo = i;
     mountMonth(groups, direction);
@@ -488,12 +532,22 @@ async function jump(month, reload = false) {
   if (loaded) return focusGroup(loaded);
   const epoch = ++c.epoch;
   c.loading = null;
-  const { groups } = await api("groups", { ...c.query, month: month.month });
+  if (month.month !== c.current?.day.slice(0, 7)) {
+    // 원본을 읽는 데 오래 걸릴 수 있으므로 앞의 달을 먼저 비워, 어디로 가는 중인지 보이게 한다
+    for (const day of c.days.values()) day.node.remove();
+    c.days.clear();
+    Object.assign(c, { groups: [], current: null, shown: null, lo: i, hi: i - 1, target: month });
+    c.list.scrollTop = 0;
+    for (const part of [c.head, c.stage, c.actions]) part.replaceChildren();
+    c.stage.style.backgroundImage = "";
+    markTimeline();
+  }
+  const groups = await fetchMonth(c, month, () => clean === c && c.epoch === epoch);
   if (clean !== c || c.epoch !== epoch) return;
   if (!groups.length) return render();  // 세어 둔 수와 어긋났으면 다시 센다
   for (const day of c.days.values()) day.node.remove();
   c.days.clear();
-  Object.assign(c, { groups: [], current: null, lo: i, hi: i });
+  Object.assign(c, { groups: [], current: null, target: null, lo: i, hi: i });
   mountMonth(groups, 1);
   focusGroup(c.groups[0]);
 }
@@ -885,7 +939,7 @@ function paintDetail() {
   const kept = group.keeps.get(photo.id);
   if (c.shown !== photo.id) {
     c.shown = photo.id;
-    c.stage.style.backgroundImage = `url("/api/photos/${photo.id}/thumb?v=${photo.version}")`;
+    c.stage.style.backgroundImage = `url("${thumbUrl(photo)}")`;
     c.stage.replaceChildren();
     // 빠르게 넘기는 동안에는 썸네일만 보여주고, 머무르면 원본을 불러온다
     clearTimeout(c.loadFull);
@@ -1010,6 +1064,7 @@ async function applyAll() {
     const result = await post("groups/resolve-all", { ...c.query, override_keep: pick(true), override_trash: pick(false) });
     undoStack.push({ restore: result.done, unkeep: result.newly_kept, reviews: result.reviews });
     report(result, "휴지통으로 옮겼습니다");
+    if (result.skipped) toast(`${number(result.done.length)}장을 휴지통으로 옮겼습니다. ${number(result.skipped)}묶음은 아직 원본을 읽는 중이라 남겨 두었습니다.`);
     overrides.clear();
     reviewed.clear();
     await render();

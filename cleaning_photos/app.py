@@ -115,7 +115,7 @@ def create_app(data_dir: Path, password: str | None = None,
     @asynccontextmanager
     async def lifespan(_):
         yield
-        scanner.stop()  # 프로그램을 끌 때 남은 사진을 다 분석할 때까지 기다리지 않는다
+        scanner.close()  # 프로그램을 끌 때 남은 사진을 다 분석할 때까지 기다리지 않는다
 
     app = FastAPI(title="Cleaning Photos", lifespan=lifespan)
     app.state.scanner = scanner
@@ -177,7 +177,7 @@ def create_app(data_dir: Path, password: str | None = None,
             "taken_at": r["taken_at"], "date_source": r["date_source"], "width": r["width"],
             "height": r["height"], "camera": r["camera"], "error": r["error"],
             "companions": json.loads(r["companions"]), "tags": tags[r["id"]],
-            "favorite": bool(r["favorite"]),
+            "favorite": bool(r["favorite"]), "rough": not r["detail"],
             "version": r["mtime_ns"] % 10**12,
         } for r in rows]
 
@@ -311,7 +311,13 @@ def create_app(data_dir: Path, password: str | None = None,
         return path
 
     @app.get("/api/photos/{photo_id}/thumb")
-    def thumb(photo_id: int):
+    def thumb(photo_id: int, sharp: bool = False):
+        """sharp면 작은 미리보기로 만든 썸네일을 원본으로 다시 만들어 준다."""
+        if sharp:
+            try:
+                scanner.refine_one(photo_id)
+            except RuntimeError as exc:
+                raise HTTPException(503, str(exc)) from exc
         path = scanner.thumb_path(photo_id)
         if not path.is_file():
             raise HTTPException(404, "미리보기 없음")
@@ -409,6 +415,13 @@ def create_app(data_dir: Path, password: str | None = None,
                         (body.clean_order,))
         return {"ok": True}
 
+    def rough_ids(found: list[dict]) -> list[int]:
+        return [i["row"]["id"] for g in found for i in g["items"] if not i["row"]["detail"]]
+
+    @app.get("/api/refining")
+    def refining():
+        return scanner.refine_left()
+
     @app.get("/api/progress")
     def progress(library_id: int, sensitivity: Sensitivity = "normal",
                  keep: int = Query(1, ge=1, le=10), exact_only: bool = False):
@@ -417,7 +430,13 @@ def create_app(data_dir: Path, password: str | None = None,
         오래 비어 있는 구간은 months에서 빠진다. 카메라 시계가 초기화된 사진처럼 묶음 없이
         몇 장만 동떨어진 달은 전체 기간을 늘려 놓으므로 strays로 따로 알린다."""
         with db.connect() as con:
+            order = clean_order(con)
             found = build_groups(con, library_id, sensitivity, keep, exact_only)
+            # 정리할 순서대로 묶음에 든 사진의 원본을 뒤에서 읽어 둔다
+            upcoming = found if not exact_only else build_groups(con, library_id)
+            if order == "desc":
+                upcoming = sorted(upcoming, key=lambda g: (g["day"] != UNKNOWN_DAY, g["day"]),
+                                  reverse=True)
             done = Counter({r["month"]: r["n"] for r in con.execute(
                 "SELECT substr(day, 1, 7) AS month, COUNT(*) AS n FROM reviews "
                 "WHERE library_id = ? GROUP BY month", (library_id,))})
@@ -428,7 +447,7 @@ def create_app(data_dir: Path, password: str | None = None,
             uncertain = con.execute(
                 "SELECT COUNT(*) FROM photos WHERE library_id = ? AND status = 'active' "
                 "AND date_source = 'mtime'", (library_id,)).fetchone()[0]
-            order = clean_order(con)
+        scanner.refine(rough_ids(upcoming))
         remaining = Counter(g["day"][:7] for g in found)
         spans: list[list[int]] = []  # 달을 0년 1월부터 센 번호로 바꿔, 가까운 달끼리 모은다
         for month in sorted({*photos, *done, *remaining} - {UNKNOWN_DAY}):
@@ -467,12 +486,16 @@ def create_app(data_dir: Path, password: str | None = None,
         with db.connect() as con:
             found = build_groups(con, library_id, sensitivity, keep, exact_only,
                                  clean_order(con) == "desc")
+            if month:
+                found = [g for g in found if g["day"][:7] == month]
+                if month == UNKNOWN_DAY:
+                    found = found[:GROUP_PAGE]
+                # 선명도를 모르면 추천할 수 없으므로, 그 달의 원본을 먼저 읽고 다시 묻게 한다
+                if waiting := rough_ids(found):
+                    scanner.refine(waiting, urgent=True)
+                    return {"total": 0, "groups": [], "waiting": len(waiting)}
             page = []
             for g in found:
-                if month and g["day"][:7] != month:
-                    continue
-                if g["day"] == UNKNOWN_DAY and len(page) >= GROUP_PAGE:
-                    break
                 items = [{**d, "keep": i["keep"], "score": i["score"], "reasons": i["reasons"]}
                          for d, i in zip(describe(con, [i["row"] for i in g["items"]]), g["items"])]
                 page.append({"day": g["day"], "exact": g["exact"], "items": items})
@@ -567,8 +590,11 @@ def create_app(data_dir: Path, password: str | None = None,
                                      body.exact_only)
             overrides = dict.fromkeys(body.override_trash, False)
             overrides |= dict.fromkeys(body.override_keep, True)
-            decided = []
+            decided, skipped = [], 0
             for g in found:
+                if rough_ids([g]):
+                    skipped += 1
+                    continue
                 pick = {True: [], False: []}
                 for i in g["items"]:
                     pid = i["row"]["id"]
@@ -578,7 +604,7 @@ def create_app(data_dir: Path, password: str | None = None,
                     continue
                 decided.append(GroupIn(keep=pick[True], trash=pick[False]))
             # 완전 중복만 지울 때는 유사 사진 검토가 남아 있으므로 확정 표시를 하지 않는다
-            return resolve_groups(decided, mark_kept=not body.exact_only)
+            return resolve_groups(decided, mark_kept=not body.exact_only) | {"skipped": skipped}
 
     @app.post("/api/libraries/{library_id}/reset-reviews")
     def reset_reviews(library_id: int):

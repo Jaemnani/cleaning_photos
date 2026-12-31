@@ -1,6 +1,7 @@
 import io
 import os
 import sqlite3
+import struct
 import time
 import zipfile
 from datetime import datetime
@@ -10,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image, ImageFilter
 
-from cleaning_photos import media
+from cleaning_photos import media, peek
 from cleaning_photos.__main__ import saved_password
 from cleaning_photos.app import create_app
 from cleaning_photos.media import date_from_filename, path_tags
@@ -346,6 +347,91 @@ def test_reviewed_groups_follow_to_another_device(app, root):
 def test_phone_password_is_kept(tmp_path):
     first = saved_password(tmp_path / "data")
     assert len(first) == 10 and saved_password(tmp_path / "data") == first
+
+
+def camera_photo(path, im, when, orientation=1):
+    """휴대폰처럼 미리보기를 넣은 사진. orientation이 6이면 센서 방향으로 누워 저장된다."""
+    if orientation == 6:
+        im = im.transpose(Image.Transpose.ROTATE_90)
+    exif = Image.Exif()
+    exif[0x0110], exif[0x0112] = "Phone", orientation
+    exif.get_ifd(0x8769)[0x9003] = when
+    noisy = Image.blend(im.resize((2016, 1512) if im.width > im.height else (1512, 2016)), Image.fromarray(
+        np.random.default_rng(1).integers(0, 256, (1512, 2016, 3) if im.width > im.height else (2016, 1512, 3),
+                                          dtype=np.uint8)), 0.12)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.suffix.lower() == ".heic":
+        noisy.save(path, quality=85, exif=exif, thumbnails=[320])
+        return path
+    small = noisy.copy()
+    small.thumbnail((160, 160))
+    thumb = io.BytesIO()
+    small.save(thumb, "JPEG", quality=80)
+    # Pillow는 IFD1을 쓰지 못하므로 TIFF 구조에 직접 붙인다
+    tiff = bytearray(exif.tobytes()[6:])
+    order = "<" if tiff[:2] == b"II" else ">"
+    ifd = struct.unpack_from(order + "I", tiff, 4)[0]
+    count = struct.unpack_from(order + "H", tiff, ifd)[0]
+    struct.pack_into(order + "I", tiff, ifd + 2 + count * 12, len(tiff))
+    start = len(tiff) + 2 + 24 + 4
+    tiff += struct.pack(order + "H HHII HHII I", 2, 0x0201, 4, 1, start, 0x0202, 4, 1,
+                        len(thumb.getvalue()), 0) + thumb.getvalue()
+    noisy.save(path, quality=92, exif=b"Exif\0\0" + bytes(tiff))
+    return path
+
+
+@pytest.mark.parametrize("name", ["a.jpg", "a.heic"])
+@pytest.mark.parametrize("orientation", [1, 6])
+def test_glance_reads_little_and_agrees_with_full_analysis(tmp_path, monkeypatch, name, orientation):
+    path = camera_photo(tmp_path / name, scene(3), "2024:05:01 10:00:00", orientation)
+    size = path.stat().st_size
+    assert size > media.PEEK_MIN
+    count = []
+    monkeypatch.setattr(peek, "open", lambda *a, **k: Counted(*a, count=count), raising=False)
+    quick = media.glance_photo(path, name, 0, tmp_path / "q.jpg", size)
+    assert quick and quick.rough and sum(count) < 256_000 < size
+    full = media.analyze_photo(path, name, 0, tmp_path / "f.jpg", size)
+    for field in ("taken_at", "date_source", "width", "height", "camera"):
+        assert getattr(quick, field) == getattr(full, field)
+    bits = np.unpackbits(np.frombuffer(quick.phash, np.uint8) ^ np.frombuffer(full.phash, np.uint8)).sum()
+    assert bits <= 8
+    with Image.open(tmp_path / "q.jpg") as a, Image.open(tmp_path / "f.jpg") as b:
+        assert abs(a.width / a.height - b.width / b.height) < 0.05
+
+
+class Counted(io.FileIO):
+    def __init__(self, path, mode, buffering=0, count=None):
+        super().__init__(path, mode)
+        self.count = count
+
+    def read(self, n=-1):
+        data = super().read(n)
+        self.count.append(len(data))
+        return data
+
+
+def test_only_compared_photos_are_read_in_full(app, root):
+    when = "2024:05:01 10:00:0"
+    camera_photo(root / "a1.jpg", scene(1), when + "0")
+    camera_photo(root / "a2.jpg", scene(1).filter(ImageFilter.GaussianBlur(3)), when + "2")
+    camera_photo(root / "alone.jpg", scene(2), when + "4")
+    app.scan()
+    assert all(p["rough"] for p in app.photos().values())
+    skipped = app.post("groups/resolve-all", library_id=app.lib)     # 선명도를 모르는 채로 버리지 않는다
+    assert skipped["skipped"] == 1 and skipped["done"] == []
+    assert app.groups(month="2024-05").get("waiting") == 2
+    for _ in range(200):
+        status = app.get("refining")
+        if not status["left"]:
+            break
+        time.sleep(0.02)
+    assert status["error"] is None
+    items = app.groups(month="2024-05")["groups"][0]["items"]
+    assert len(items) == 2 and not any(p["rough"] for p in items)
+    alone = app.photos()["alone.jpg"]
+    assert alone["rough"]                                            # 비교할 것이 없으면 원본을 읽지 않는다
+    assert app.http.get(f"/api/photos/{alone['id']}/thumb", params={"sharp": True}).status_code == 200
+    assert not app.photos()["alone.jpg"]["rough"]
 
 
 def test_lost_connection_is_resumed(app, root, monkeypatch):

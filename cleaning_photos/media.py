@@ -15,6 +15,8 @@ import numpy as np
 from PIL import ExifTags, Image, ImageOps
 from pillow_heif import register_heif_opener
 
+from .peek import peek
+
 register_heif_opener()
 Image.MAX_IMAGE_PIXELS = 500_000_000  # 2억 화소 폰 사진까지 허용
 
@@ -27,6 +29,7 @@ SIDECAR_EXTS = (".aae", ".xmp")
 
 THUMB_SIZE = 480
 ANALYSIS_SIZE = 512
+PEEK_MIN = 400 * 1024  # 이보다 작은 파일은 골라 읽는 것이나 다 읽는 것이나 비슷하다
 MAX_IN_MEMORY = 100 * 1024 * 1024
 UNREADABLE = "이미지를 열 수 없음"
 
@@ -45,6 +48,7 @@ class Analysis:
     is_screenshot: bool = False
     error: str | None = None
     sha256: str | None = None
+    rough: bool = False  # 작은 미리보기로만 분석해 선명도를 모른다
     tags: list[str] = field(default_factory=list)
 
 
@@ -190,15 +194,83 @@ def synology_preview(path: Path, mtime_ns: int) -> Path | None:
         return None
 
 
-def _open_preview(preview: Path, width: int, height: int) -> Image.Image | None:
+def _open_preview(preview, width: int, height: int, orientation: int = 1) -> Image.Image | None:
     """원본과 방향이 다르거나 열리지 않으면 None. width와 height는 회전을 적용한 원본 크기다."""
     try:
         with Image.open(preview) as im:
             im.thumbnail((ANALYSIS_SIZE, ANALYSIS_SIZE))
             small = _to_rgb(ImageOps.exif_transpose(im))
+        if turn := _TURNS.get(orientation):
+            small = small.transpose(turn)
     except Exception:
         return None
     return small if abs(small.width / small.height / (width / height) - 1) < 0.03 else None
+
+
+_TURNS = {2: Image.Transpose.FLIP_LEFT_RIGHT, 3: Image.Transpose.ROTATE_180,
+          4: Image.Transpose.FLIP_TOP_BOTTOM, 5: Image.Transpose.TRANSPOSE,
+          6: Image.Transpose.ROTATE_270, 7: Image.Transpose.TRANSVERSE,
+          8: Image.Transpose.ROTATE_90}
+
+
+def _read_info(im: Image.Image, result: Analysis, rel_path: str) -> int:
+    """크기, 촬영일, 기종, 종류 태그를 채우고 EXIF의 회전 값을 돌려준다."""
+    width, height = im.size
+    exif = im.getexif()
+    details = exif.get_ifd(ExifTags.IFD.Exif)
+    orientation = exif.get(ExifTags.Base.Orientation, 1)
+    if orientation in (5, 6, 7, 8):
+        width, height = height, width
+    result.width, result.height = width, height
+    if dt := _exif_date(exif, details):
+        result.taken_at, result.date_source = dt, "exif"
+    result.camera = str(exif.get(ExifTags.Base.Model) or "").strip("\0 ") or None
+    lens = str(details.get(ExifTags.Base.LensModel) or "").lower()
+    comment = details.get(ExifTags.Base.UserComment) or b""
+    if isinstance(comment, str):
+        comment = comment.encode("utf-8", "ignore")
+    result.is_screenshot = bool(_SCREENSHOT.search(rel_path)) or b"Screenshot" in comment
+    if result.is_screenshot:
+        result.tags.append("스크린샷")
+    elif "front" in lens:
+        result.tags.append("셀카")
+    elif result.camera and max(width, height) >= 2.4 * min(width, height):
+        result.tags.append("파노라마")
+    return orientation
+
+
+def _compare_by(small: Image.Image, result: Analysis) -> Image.Image:
+    gray = small.convert("L")
+    result.phash = _dhash(gray)
+    result.colors = np.asarray(small.resize((4, 4), Image.Resampling.BOX)).tobytes()
+    return gray
+
+
+def _save_thumb(small: Image.Image, thumb: Path) -> None:
+    small.thumbnail((THUMB_SIZE, THUMB_SIZE))
+    try:
+        save_atomic(small, thumb)
+    except OSError as exc:  # 디스크가 가득 찬 것을 사진을 못 읽은 것으로 넘기면 안 된다
+        raise RuntimeError(f"썸네일을 저장할 수 없습니다: {exc}") from exc
+
+
+def glance_photo(path: Path, rel_path: str, mtime_ns: int, thumb: Path, size: int) -> Analysis | None:
+    """파일의 일부만 읽어 분석한다. 쓸 만한 미리보기가 없으면 None.  파일을 읽지 못하면 OSError를 낸다."""
+    if size < PEEK_MIN or not (found := peek(path, size)):
+        return None
+    result = Analysis(*_fallback_date(path.name, mtime_ns), tags=path_tags(rel_path), rough=True)
+    try:
+        with Image.open(found.header) as im:
+            orientation = _read_info(im, result, rel_path)
+    except Exception:
+        return None
+    small = _open_preview(found.preview, result.width, result.height,
+                          1 if found.upright else orientation)
+    if small is None or max(small.size) < 120:
+        return None
+    _compare_by(small, result)
+    _save_thumb(small, thumb)
+    return result
 
 
 def analyze_photo(path: Path, rel_path: str, mtime_ns: int, thumb: Path, size: int = 0,
@@ -218,23 +290,10 @@ def analyze_photo(path: Path, rel_path: str, mtime_ns: int, thumb: Path, size: i
         source_file = io.BytesIO(data)
     try:
         with decoding, Image.open(source_file) as im:
-            width, height = im.size
-            exif = im.getexif()
-            details = exif.get_ifd(ExifTags.IFD.Exif)
-            if exif.get(ExifTags.Base.Orientation, 1) in (5, 6, 7, 8):
-                width, height = height, width
-            result.width, result.height = width, height
-            if dt := _exif_date(exif, details):
-                result.taken_at, result.date_source = dt, "exif"
-            result.camera = str(exif.get(ExifTags.Base.Model) or "").strip("\0 ") or None
-            lens = str(details.get(ExifTags.Base.LensModel) or "").lower()
-            comment = details.get(ExifTags.Base.UserComment) or b""
-            if isinstance(comment, str):
-                comment = comment.encode("utf-8", "ignore")
-
+            orientation = _read_info(im, result, rel_path)
             # 180도나 거울 방향은 가로세로 비율로 확인할 수 없으므로 원본을 쓴다
-            upright = exif.get(ExifTags.Base.Orientation, 1) in (1, 6, 8)
-            small = _open_preview(preview, width, height) if preview and upright else None
+            small = (_open_preview(preview, result.width, result.height)
+                     if preview and orientation in (1, 6, 8) else None)
             if small is None:
                 im.thumbnail((ANALYSIS_SIZE, ANALYSIS_SIZE))
                 small = _to_rgb(ImageOps.exif_transpose(im))
@@ -242,26 +301,10 @@ def analyze_photo(path: Path, rel_path: str, mtime_ns: int, thumb: Path, size: i
         result.error = f"{UNREADABLE}: {exc}"[:300]
         return result
 
-    gray = small.convert("L")
-    pixels = np.asarray(gray, dtype=np.float32)
-    result.phash = _dhash(gray)
-    result.colors = np.asarray(small.resize((4, 4), Image.Resampling.BOX)).tobytes()
+    pixels = np.asarray(_compare_by(small, result), dtype=np.float32)
     result.sharpness = _sharpness(pixels)
     result.exposure = _exposure(pixels)
-
-    result.is_screenshot = bool(_SCREENSHOT.search(rel_path)) or b"Screenshot" in comment
-    if result.is_screenshot:
-        result.tags.append("스크린샷")
-    elif "front" in lens:
-        result.tags.append("셀카")
-    elif result.camera and max(width, height) >= 2.4 * min(width, height):
-        result.tags.append("파노라마")
-
-    small.thumbnail((THUMB_SIZE, THUMB_SIZE))
-    try:
-        save_atomic(small, thumb)
-    except OSError as exc:  # 디스크가 가득 찬 것을 사진을 못 읽은 것으로 넘기면 안 된다
-        raise RuntimeError(f"썸네일을 저장할 수 없습니다: {exc}") from exc
+    _save_thumb(small, thumb)
     return result
 
 

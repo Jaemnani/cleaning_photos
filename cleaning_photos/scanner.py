@@ -4,7 +4,7 @@ import json
 import os
 import threading
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -20,6 +20,7 @@ SKIP_DIRS = {"@eadir", "#recycle", "#snapshot", "@tmp", "$recycle.bin",
 
 MAX_LIVE_VIDEO_BYTES = 20 * 1024 * 1024
 MAX_PAIR_GAP_NS = 60 * 10**9
+GLANCE_EXTS = (".jpg", ".jpeg", ".heic", ".heif")
 READERS = 8  # 네트워크 드라이브는 응답을 기다리는 시간이 길어 CPU 수보다 많이 동시에 읽는다
 PRIMARY_EXTS = media.PHOTO_EXTS + media.RAW_EXTS + media.VIDEO_EXTS
 
@@ -144,6 +145,15 @@ class Scanner:
         self.decoding = threading.BoundedSemaphore(os.cpu_count() or 1)
         self.stopping = threading.Event()
         self.phase_started = 0.0
+        self.preview_folders: dict[Path, bool] = {}
+        # 스캔이 끝난 뒤 묶음에 든 사진의 원본을 뒤에서 읽는 일. urgent는 화면이 기다리는 사진
+        self.closing = threading.Event()
+        self.refine_lock = threading.Lock()
+        self.queue: deque[int] = deque()
+        self.urgent: set[int] = set()
+        self.refining: set[int] = set()
+        self.refiners = 0
+        self.refine_error: str | None = None
         self.progress = Progress()
         # 스캔과 파일 이동이 겹치면 색인이 어긋나므로 이 락을 함께 쓴다
         self.lock = threading.Lock()
@@ -174,6 +184,72 @@ class Scanner:
     def stop(self) -> None:
         """하던 파일까지만 끝내고 멈춘다. 다시 스캔하면 남은 파일부터 이어진다."""
         self.stopping.set()
+
+    def close(self) -> None:
+        self.closing.set()
+        self.stop()
+
+    def refine(self, ids: list[int], urgent: bool = False) -> None:
+        """원본을 읽어 선명도까지 채울 사진을 정한다. urgent면 맨 앞에 끼우고, 아니면 새로 짠다."""
+        with self.refine_lock:
+            self.refine_error = None
+            if urgent:
+                self.urgent = set(ids)
+                self.queue = deque(dict.fromkeys([*ids, *self.queue]))
+            else:
+                self.queue = deque([i for i in self.queue if i in self.urgent] + ids)
+            starting = min(self.workers, len(self.queue)) - self.refiners
+            self.refiners += max(0, starting)
+        for _ in range(starting):
+            threading.Thread(target=self._refine_loop, daemon=True).start()
+
+    def refine_left(self) -> dict:
+        with self.refine_lock:
+            return {"left": len(self.urgent), "error": self.refine_error}
+
+    def _refine_loop(self) -> None:
+        while True:
+            while self.progress.running and not self.closing.is_set():
+                time.sleep(0.2)
+            with self.refine_lock:
+                photo_id = next((i for i in iter(lambda: self.queue.popleft() if self.queue else None, None)
+                                 if i not in self.refining), None)
+                if photo_id is None or self.closing.is_set():
+                    self.refiners -= 1
+                    return
+                self.refining.add(photo_id)
+            error = None
+            try:
+                self.refine_one(photo_id)
+            except Exception as exc:
+                error = str(exc)
+            with self.refine_lock:
+                self.refining.discard(photo_id)
+                self.urgent.discard(photo_id)
+                if error:
+                    self.refine_error = error
+                    self.queue.clear()
+                    self.urgent.clear()
+
+    def refine_one(self, photo_id: int) -> None:
+        with self.db.connect() as con:
+            row = con.execute("SELECT p.*, l.path AS root FROM photos p JOIN libraries l "
+                              "ON l.id = p.library_id WHERE p.id = ? AND p.status = 'active' "
+                              "AND p.detail = 0", (photo_id,)).fetchone()
+        if row is None:
+            return
+        root = Path(row["root"])
+        f = FoundFile(row["rel_path"], row["size"], row["mtime_ns"], json.loads(row["companions"]))
+        _, _, result = self._analyze(root, photo_id, f, glance=False)
+        if result is None:
+            if not root.is_dir():
+                raise RuntimeError(f"폴더에 접근할 수 없습니다: {root}. 다시 연결한 뒤 새로고침하세요.")
+            # 이 파일만 못 읽는 것이면 기다리지 않게 하고, 다음 스캔에서 다시 해본다
+            with self.db.connect() as con:
+                con.execute("UPDATE photos SET detail = 1, error = ? WHERE id = ? AND status = 'active'",
+                            (f"{media.UNREADABLE}: 파일을 읽지 못했습니다", photo_id))
+            return
+        self._save([(photo_id, f, result)])
 
     def status(self) -> dict:
         return asdict(self.progress) | {"elapsed": time.monotonic() - self.phase_started}
@@ -215,7 +291,7 @@ class Scanner:
             raise RuntimeError("폴더가 비어 있습니다. 드라이브나 NAS가 연결되어 있는지 확인하세요. "
                                "기존 색인은 그대로 두었습니다.")
 
-        self.preview_folders: dict[Path, bool] = {}
+        self.preview_folders = {}
         todo, moved, missing = self._sync_rows(library_id, found, unreadable)
         self._phase("사진 분석 중", len(todo))
         errors = analyzed = 0
@@ -307,7 +383,7 @@ class Scanner:
                 todo.append((pid, f))
         return todo, moved, len(gone)
 
-    def _analyze(self, root: Path, photo_id: int, f: FoundFile):
+    def _analyze(self, root: Path, photo_id: int, f: FoundFile, glance: bool = True):
         self.preview_path(photo_id).unlink(missing_ok=True)
         path, thumb = root / f.rel_path, self.thumb_path(photo_id)
         try:
@@ -318,8 +394,12 @@ class Scanner:
             else:
                 preview = (media.synology_preview(path, f.mtime_ns)
                            if self._has_previews(path.parent) else None)
-                result = media.analyze_photo(path, f.rel_path, f.mtime_ns, thumb, f.size,
-                                             preview, self.decoding)
+                result = None
+                if glance and preview is None and f.ext in GLANCE_EXTS:
+                    result = media.glance_photo(path, f.rel_path, f.mtime_ns, thumb, f.size)
+                if result is None:
+                    result = media.analyze_photo(path, f.rel_path, f.mtime_ns, thumb, f.size,
+                                                 preview, self.decoding)
         except OSError:
             return photo_id, f, None
         if any(c.lower().endswith((".mov", ".mp4")) for c in f.companions):
@@ -339,10 +419,11 @@ class Scanner:
                     "UPDATE photos SET status = 'active', size = ?, mtime_ns = ?, taken_at = ?, "
                     "date_source = ?, width = ?, height = ?, camera = ?, phash = ?, colors = ?, "
                     "sharpness = ?, exposure = ?, is_screenshot = ?, error = ?, companions = ?, "
-                    "sha256 = ? WHERE id = ?",
+                    "sha256 = ?, detail = ? WHERE id = ? AND status != 'trashed'",
                     (f.size, f.mtime_ns, a.taken_at.isoformat(timespec="seconds"), a.date_source,
                      a.width, a.height, a.camera, a.phash, a.colors, a.sharpness, a.exposure,
-                     a.is_screenshot, a.error, json.dumps(f.companions), a.sha256, pid))
+                     a.is_screenshot, a.error, json.dumps(f.companions), a.sha256,
+                     not a.rough, pid))
                 con.execute("DELETE FROM photo_tags WHERE photo_id = ? AND source = 'auto'", (pid,))
                 for tag in a.tags:
                     add_tag(con, [pid], tag, "auto")
@@ -351,7 +432,9 @@ class Scanner:
         with self.db.connect() as con:
             rows = con.execute(
                 "SELECT id, rel_path FROM photos p WHERE library_id = ? AND status = 'active' "
-                "AND sha256 IS NULL AND size > 0 AND EXISTS (SELECT 1 FROM photos q "
+                # 대강 본 사진은 촬영일이 같은 사본과 묶여 원본을 읽을 때 해시를 구한다
+                "AND sha256 IS NULL AND size > 0 AND NOT (detail = 0 AND date_source = 'exif') "
+                "AND EXISTS (SELECT 1 FROM photos q "
                 "WHERE q.library_id = p.library_id AND q.size = p.size AND q.id != p.id "
                 "AND q.status = 'active')", (library_id,)).fetchall()
         self._phase("중복 파일 확인 중", len(rows))
