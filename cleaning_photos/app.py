@@ -64,6 +64,25 @@ class ResolveIn(BaseModel):
     groups: list[GroupIn]
 
 
+class DraftItem(BaseModel):
+    id: int
+    version: int
+    keep: bool      # 추천
+    chosen: bool    # 사용자의 결정
+
+
+class DraftIn(BaseModel):
+    day: str
+    exact: bool
+    items: list[DraftItem] = Field(min_length=1)
+
+
+class DraftsIn(BaseModel):
+    library_id: int
+    save: list[DraftIn] = []
+    remove: list[str] = []
+
+
 class SettingsIn(BaseModel):
     clean_order: Literal["asc", "desc"]
 
@@ -82,6 +101,10 @@ class ResolveAllIn(BaseModel):
     # 화면에서 사용자가 추천과 다르게 바꿔 둔 사진
     override_keep: list[int] = []
     override_trash: list[int] = []
+
+
+def draft_key(ids) -> str:
+    return ",".join(map(str, sorted(ids)))
 
 
 def create_app(data_dir: Path, password: str | None = None,
@@ -455,6 +478,40 @@ def create_app(data_dir: Path, password: str | None = None,
                 page.append({"day": g["day"], "exact": g["exact"], "items": items})
         return {"total": len(found), "groups": page}
 
+    @app.get("/api/drafts")
+    def drafts(library_id: int):
+        """검토해 둔 묶음. 그 사이 버리거나 바뀐 사진이 들어 있으면 버리고 다시 검토하게 한다."""
+        with db.connect() as con:
+            saved = {r["key"]: json.loads(r["data"]) for r in con.execute(
+                "SELECT key, data FROM drafts WHERE library_id = ?", (library_id,))}
+            if not saved:
+                return []
+            wanted = {i["id"] for d in saved.values() for i in d["items"]}
+            rows = [r for r in con.execute("SELECT * FROM photos WHERE library_id = ? "
+                                           "AND status = 'active'", (library_id,))
+                    if r["id"] in wanted]
+            now = {p["id"]: p for p in describe(con, rows)}
+            result = []
+            for key, d in saved.items():
+                if any(i["id"] not in now or now[i["id"]]["version"] != i["version"]
+                       for i in d["items"]):
+                    con.execute("DELETE FROM drafts WHERE library_id = ? AND key = ?",
+                                (library_id, key))
+                    continue
+                result.append({**d, "items": [{**now[i["id"]], **i, "reasons": []}
+                                              for i in d["items"]]})
+        return result
+
+    @app.post("/api/drafts")
+    def save_drafts(body: DraftsIn):
+        with db.connect() as con:
+            con.executemany("DELETE FROM drafts WHERE library_id = ? AND key = ?",
+                            [(body.library_id, key) for key in body.remove])
+            con.executemany("INSERT OR REPLACE INTO drafts VALUES (?, ?, ?)",
+                            [(body.library_id, draft_key(i.id for i in d.items),
+                              d.model_dump_json()) for d in body.save])
+        return {"ok": True}
+
     def trash_ids(ids: list[int]) -> dict:
         return each(ids, lambda con, pid: trash.move_to_trash(con, pid, trash_dir))
 
@@ -471,6 +528,8 @@ def create_app(data_dir: Path, password: str | None = None,
                 pid for g in groups if mark_kept for pid in g.keep if con.execute(
                     "UPDATE photos SET kept = 1 WHERE id = ? AND status = 'active' AND kept = 0",
                     (pid,)).rowcount]
+            con.executemany("DELETE FROM drafts WHERE key = ?",
+                            [(draft_key(g.keep + g.trash),) for g in groups])
             result["reviews"] = []
             for g in groups:
                 members = [rows[pid] for pid in g.keep + g.trash if pid in rows]

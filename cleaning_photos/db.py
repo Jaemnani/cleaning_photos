@@ -48,6 +48,13 @@ CREATE TABLE IF NOT EXISTS reviews (
     reviewed_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS reviews_library ON reviews (library_id, day);
+-- 검토만 하고 아직 적용하지 않은 묶음. 다른 기기에서도 이어서 할 수 있게 여기에 둔다
+CREATE TABLE IF NOT EXISTS drafts (
+    library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+    key TEXT NOT NULL,                      -- 사진 id를 작은 순서로 이은 것
+    data TEXT NOT NULL,                     -- {day, exact, items: [{id, version, keep, chosen}]}
+    PRIMARY KEY (library_id, key)
+);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL

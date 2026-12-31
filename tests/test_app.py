@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from PIL import Image, ImageFilter
 
 from cleaning_photos import media
+from cleaning_photos.__main__ import saved_password
 from cleaning_photos.app import create_app
 from cleaning_photos.media import date_from_filename, path_tags
 
@@ -312,6 +313,39 @@ def test_old_index_gains_favorites(root, tmp_path):
     con.commit()
     con.close()
     assert not Client(root, tmp_path / "old").photos()["a.jpg"]["favorite"]
+
+
+def test_reviewed_groups_follow_to_another_device(app, root):
+    burst(root)
+    app.scan()
+    group = app.groups()["groups"][0]
+    draft = {"day": group["day"], "exact": group["exact"], "items": [
+        {"id": p["id"], "version": p["version"], "keep": p["keep"], "chosen": not p["keep"]}
+        for p in group["items"]]}
+    key = ",".join(map(str, sorted(p["id"] for p in group["items"])))
+
+    def saved():
+        return app.get("drafts", library_id=app.lib)
+    app.post("drafts", library_id=app.lib, save=[draft])
+    found = saved()[0]["items"]
+    assert [p["chosen"] for p in found] == [not p["keep"] for p in group["items"]] and found[0]["path"]
+    app.post("drafts", library_id=app.lib, remove=[key])
+    assert saved() == []
+
+    app.post("drafts", library_id=app.lib, save=[draft])
+    app.post("groups/resolve", groups=[{"keep": [p["id"] for p in group["items"]], "trash": []}])
+    assert saved() == []                                             # 적용하면 사라진다
+    app.post("drafts", library_id=app.lib, save=[draft])
+    app.post("trash", ids=[group["items"][0]["id"]])
+    assert saved() == []                                             # 그 사이 버린 사진이 있으면 쓰지 않는다
+    app.post("drafts", library_id=app.lib, save=[
+        {**draft, "items": [{**i, "version": i["version"] + 1} for i in draft["items"][1:]]}])
+    assert saved() == []                                             # 번호만 같은 다른 파일이면 쓰지 않는다
+
+
+def test_phone_password_is_kept(tmp_path):
+    first = saved_password(tmp_path / "data")
+    assert len(first) == 10 and saved_password(tmp_path / "data") == first
 
 
 def test_lost_connection_is_resumed(app, root, monkeypatch):

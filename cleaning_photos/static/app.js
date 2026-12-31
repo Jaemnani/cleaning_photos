@@ -36,7 +36,7 @@ const state = {
 let photos = [];                 // 현재 화면에 보이는 사진 (크게 보기의 이전/다음 순서)
 const selected = new Set();
 const overrides = new Map();     // 정리 탭에서 추천과 다르게 고른 사진: id -> 남김 여부
-const reviewed = new Map();      // 검토만 하고 아직 적용하지 않은 묶음: 사진 id들 -> 묶음. 다른 달로 옮겨도 남는다
+const reviewed = new Map();      // 검토만 하고 아직 적용하지 않은 묶음: 사진 id들 -> 묶음. 서버에도 저장해 다른 기기에서 이어진다
 let renderToken = 0;             // 늦게 도착한 이전 화면의 응답을 버리기 위한 번호
 let scanTimer = null;
 
@@ -297,15 +297,59 @@ async function renderBrowse(view, token) {
 // 왼쪽은 날짜별 묶음 목록, 오른쪽은 고른 사진의 크게 보기다.
 // 목록을 위아래로 스크롤하면 맨 위에 온 묶음이, 줄을 좌우로 스크롤하면 그 줄의 사진이 선택된다.
 
-const STEP = 118;                // 썸네일 한 칸(110px + 간격)의 너비
+// 썸네일 한 칸의 너비(간격 8px 포함). 휴대폰에서는 줄여서 큰 사진에 자리를 내준다
+const STEP = matchMedia("(max-width: 900px)").matches ? 86 : 118;
 
 const undoStack = [];            // { token, groups, restore, unkeep }
 let clean = null;                // 지금 떠 있는 정리 화면
 
 const dropCount = (groups) => groups.reduce((n, g) => n + [...g.keeps.values()].filter((k) => !k).length, 0);
 
+// 검토한 내용은 서버에 저장한다. 휴대폰은 안 보이는 탭을 말없이 닫고, PC와 휴대폰을 오가며 쓰기도 한다
+const drafts = { saved: new Map(), timer: null, queue: Promise.resolve() };
+const draftOf = (g) => ({ day: g.day, exact: g.exact,
+  items: g.items.map(({ id, version, keep }) => ({ id, version, keep, chosen: g.keeps.get(id) })) });
+const draftsPending = () => reviewed.size !== drafts.saved.size
+  || [...reviewed].some(([key, g]) => drafts.saved.get(key) !== JSON.stringify(draftOf(g)));
+function saveDraftsSoon() {
+  clearTimeout(drafts.timer);
+  drafts.timer = setTimeout(guard(saveDrafts), 400);
+}
+/** 저장된 것과 달라진 묶음만 보낸다. */
+function saveDrafts() {
+  clearTimeout(drafts.timer);
+  const library_id = state.library, { saved } = drafts;
+  const now = new Map([...reviewed].map(([key, g]) => [key, JSON.stringify(draftOf(g))]));
+  const task = drafts.queue.then(async () => {
+    const save = [...now].filter(([key, text]) => saved.get(key) !== text).map(([, text]) => JSON.parse(text));
+    const remove = [...saved.keys()].filter((key) => !now.has(key));
+    if (!save.length && !remove.length) return;
+    await post("drafts", { library_id, save, remove });
+    saved.clear();
+    for (const [key, text] of now) saved.set(key, text);
+  });
+  drafts.queue = task.catch(() => {});
+  return task;
+}
+async function loadDrafts() {
+  await saveDrafts();
+  const found = await api("drafts", { library_id: state.library });
+  reviewed.clear();
+  drafts.saved.clear();
+  for (const { day, exact, items } of found) {
+    const group = { day, exact, items, keeps: new Map(items.map((p) => [p.id, p.chosen])) };
+    const key = reviewKey(group);
+    reviewed.set(key, group);
+    drafts.saved.set(key, JSON.stringify(draftOf(group)));
+    for (const [id, keep] of group.keeps) overrides.set(id, keep);
+  }
+}
+addEventListener("visibilitychange", () => { if (document.hidden && state.library) saveDrafts().catch(() => {}); });
+
 async function renderClean(view, token) {
   const query = { library_id: state.library, sensitivity: state.sensitivity, keep: state.keep, exact_only: state.exactOnly };
+  await loadDrafts();
+  if (token !== renderToken) return;
   const progress = await api("progress", query);
   if (token !== renderToken) return;
   const c = clean = {
@@ -333,7 +377,7 @@ async function renderClean(view, token) {
   const remaining = sum(c.months, "remaining"), any = remaining + sum(c.months, "done") > 0;
   if (any) buildTimeline(c);
   view.replaceChildren(
-    el("div", { class: "bar" }, c.summary, el("span", { class: "push" }),
+    el("div", { class: "bar" }, c.summary, el("span", { class: "push" }), el("div", { class: "tools" },
       el("div", { class: "segmented", role: "group", "aria-label": "정리 순서" }, [["asc", "과거부터"], ["desc", "최신부터"]].map(([value, label]) =>
         el("button", { "aria-pressed": String(c.order === value), onclick: guard(async () => {
           if (c.order === value) return;
@@ -353,8 +397,9 @@ async function renderClean(view, token) {
           await post(`libraries/${state.library}/reset-reviews`);
           await render();
         }) }, "검토한 묶음 다시 보기"),
-        el("p", { class: "muted" }, "단축키: ← → 사진, ↑ ↓ 묶음, Space 남김/버림, E 전부 남김, D 전부 버림, S 즐겨찾기, F 이 묶음 적용, Shift+F 검토한 묶음 모두 적용, Z 되돌리기"))),
-      remaining > 0 && el("button", { onclick: guard(applyAll) }, "추천대로 모두 정리")),
+        el("p", { class: "muted touch-only" }, "큰 사진을 좌우로 밀면 사진, 위아래로 밀면 묶음이 바뀝니다. 위로 밀거나 '다음'을 누르면 지금 묶음이 '검토함'이 됩니다."),
+        el("p", { class: "muted keys-only" }, "단축키: ← → 사진, ↑ ↓ 묶음, Space 남김/버림, E 전부 남김, D 전부 버림, S 즐겨찾기, F 이 묶음 적용, Shift+F 검토한 묶음 모두 적용, Z 되돌리기"))),
+      remaining > 0 && el("button", { onclick: guard(applyAll) }, "추천대로 모두 정리"))),
     any && c.timeline.node || "",
     remaining ? el("div", { class: "clean" }, c.list, c.detail)
       : el("p", { class: "empty" }, any ? "비슷한 사진을 모두 정리했습니다." : "정리할 비슷한 사진이 없습니다."));
@@ -626,7 +671,7 @@ function addGroup(group, anchor) {
   // 스크롤 폭은 사진 수만큼 두고, 보이는 창은 sticky로 고정한 채 안쪽 줄(reel)만 직접 민다.
   // 그래서 줄이 끝까지 밀린 뒤에도 스크롤이 남아 선택 위치가 오른쪽으로 이동한다.
   group.reel = el("div", { class: "reel" }, group.tiles.map((t) => t.node));
-  group.node = el("div", { class: "strip", style: `--step:${STEP}px;--extra:${(group.items.length - 1) * STEP}px` },
+  group.node = el("div", { class: "strip", style: `--step:${STEP}px;--thumb:${STEP - 8}px;--extra:${(group.items.length - 1) * STEP}px` },
     el("div", { class: "track" }, group.items.map((_, i) => el("i", { class: "stop", style: `left:${i * STEP}px` })),
       el("div", { class: "window" }, group.reel,
         el("button", { class: "seen", "data-keys": true, title: "누르면 검토한 묶음에서 뺍니다", onclick: () => setReviewed(group, false) }, "✓ 검토함"))));
@@ -702,6 +747,7 @@ function paintSummary() {
   c.apply.hidden = !reviewed.size;
   c.apply.replaceChildren(`검토한 ${number(reviewed.size)}묶음 적용`, el("span", { class: "saving" }, ` (${number(drop)}장 버리기)`), hint("⇧F"));
   c.undo.disabled = !undoStack.length;
+  saveDraftsSoon();
 }
 
 /** align: 스크롤로 고른 경우에는 사용자가 움직이는 중인 축을 건드리지 않는다. */
@@ -779,6 +825,24 @@ function followList(c) {
     sideways = 0;
     if (group.items[index]) focusGroup(group, index);
   }, { passive: false });
+  // 손가락으로 좌우로 밀면 사진, 위아래로 밀면 묶음이 바뀐다. 확대해 보는 동안에는 화면 이동에 양보한다
+  const zoomed = () => (window.visualViewport?.scale ?? 1) > 1.05;
+  let from = null;
+  stage.addEventListener("pointerdown", (event) => {
+    stage.classList.toggle("zoomed", zoomed());
+    from = event.pointerType === "touch" && event.isPrimary && !zoomed() && event.target.tagName !== "VIDEO"
+      ? { x: event.clientX, y: event.clientY } : null;
+  });
+  stage.addEventListener("pointercancel", () => { from = null; });
+  stage.addEventListener("pointerup", guard(async (event) => {
+    if (!from || !event.isPrimary || !c.current || c.busy || zoomed()) return;
+    const x = event.clientX - from.x, y = event.clientY - from.y;
+    from = null;
+    if (Math.max(Math.abs(x), Math.abs(y)) < 40) return;
+    if (Math.abs(y) > Math.abs(x)) return y < 0 ? later() : step(-1);
+    const index = c.current.index - Math.sign(x);
+    if (c.current.items[index]) focusGroup(c.current, index);
+  }));
   new ResizeObserver(() => {
     if (clean !== c || !c.current || c.current.done) return;
     openGroups().forEach(placeReel);
@@ -845,10 +909,16 @@ function paintDetail() {
       onclick: guard(() => starPhoto(group, photo)) }, star(photo.favorite), el("span", { class: "word" }, " 즐겨찾기"), hint("S")),
     el("button", { class: "danger", onclick: () => setKeep(group, ids, false) }, "전부 버림", hint("D")),
     el("button", { onclick: () => setKeep(group, ids, true) }, "전부 남김", hint("E")),
+    el("button", { class: "later touch-only push", onclick: guard(later) }, "다음"),
     el("button", { class: "primary push", onclick: guard(() => resolve([group])) },
       ids.length < 2 ? (keep ? "남기고 다음" : "버리고 다음") : !drop ? `${keep}장 모두 남기고 다음` : !keep ? `${drop}장 모두 버리고 다음` : `${keep}장 남기고 ${drop}장 버리기`, hint("F")));
 }
 
+/** 적용은 나중에 한꺼번에 하기로 하고 다음 묶음으로 */
+function later() {
+  setReviewed(clean.current, true);
+  return step(1);
+}
 /** 다음(1)이나 이전(-1) 묶음으로. 끝까지 갔으면 건너뛴 첫 묶음으로 돌아온다. */
 async function step(direction) {
   const c = clean;
@@ -947,8 +1017,8 @@ async function applyAll() {
 }
 
 document.addEventListener("keydown", guardKeys);
-// 검토한 내용은 이 화면에만 있으므로, 적용하지 않고 닫으려 하면 브라우저가 한 번 묻게 한다
-addEventListener("beforeunload", (event) => { if (reviewed.size) event.preventDefault(); });
+// 아직 서버에 저장되지 않은 내용이 있을 때만 브라우저가 한 번 묻게 한다
+addEventListener("beforeunload", (event) => { if (draftsPending()) { saveDrafts().catch(() => {}); event.preventDefault(); } });
 function guardKeys(event) {
   if (state.tab !== "clean" || !clean?.current || event.altKey || document.querySelector("dialog[open]")) return;
   const control = event.target.closest?.("button, input, select, summary, video");
@@ -960,10 +1030,7 @@ function guardKeys(event) {
   const actions = {
     ArrowLeft: () => move(-1), ArrowRight: () => move(1),
     ArrowUp: () => step(-1),
-    ArrowDown: () => {
-      if (!event.repeat) setReviewed(group, true);  // 꾹 눌러 훑고 지나간 묶음은 세지 않는다
-      return step(1);
-    },
+    ArrowDown: () => event.repeat ? step(1) : later(),  // 꾹 눌러 훑고 지나간 묶음은 세지 않는다
     d: () => setKeep(group, group.items.map((p) => p.id), false),
     e: () => setKeep(group, group.items.map((p) => p.id), true),
     " ": () => setKeep(group, [group.items[index].id], !group.keeps.get(group.items[index].id)),
@@ -1073,6 +1140,7 @@ $("#picker-cancel").onclick = () => $("#picker").close();
 $("#picker-ok").onclick = guard(async () => {
   const { id } = await post("libraries", { path: $("#picker-path").value });
   $("#picker").close();
+  await saveDrafts();
   switchLibrary(id);
   await loadLibraries();
   await startScan();
@@ -1085,6 +1153,7 @@ function switchLibrary(id) {
   selected.clear();
   overrides.clear();
   reviewed.clear();
+  drafts.saved = new Map();  // 앞 폴더의 검토 내용은 서버에 그대로 둔다
   undoStack.length = 0;
 }
 async function loadLibraries() {
@@ -1138,7 +1207,11 @@ async function pollScan() {
   }
 }
 $("#scan").onclick = guard(startScan);
-$("#library").onchange = (event) => { switchLibrary(+event.target.value); render(); };
+$("#library").onchange = guard(async (event) => {
+  await saveDrafts();
+  switchLibrary(+event.target.value);
+  await render();
+});
 $("#remove-library").onclick = guard(async () => {
   if (!confirm("이 폴더의 색인과 직접 단 태그를 지웁니다. 사진 파일은 그대로 남습니다. 계속할까요?")) return;
   await api(`libraries/${state.library}`, { method: "DELETE" });
