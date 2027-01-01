@@ -44,13 +44,21 @@ jobs:
           xcrun simctl addmedia "$id" "$RUNNER_TEMP"/samples/*.jpg
       - name: 시뮬레이터의 실제 사진첩으로 확인
         run: |
-          flutter build ios --simulator --debug
+          # flutter test는 앱을 다시 설치해 사진 권한을 지우므로, 직접 설치하고 권한을 준 뒤 실행한다
+          flutter build ios --simulator --debug -t integration_test/app_test.dart
           xcrun simctl install "$SIM" build/ios/iphonesimulator/Runner.app
           xcrun simctl privacy "$SIM" grant photos com.jaemnani.photoSweep
-          flutter test integration_test -d "$SIM" 2>&1 | while IFS= read -r line; do
-            echo "$line"
-            case "$line" in *SCREENSHOT*) xcrun simctl io "$SIM" screenshot "$RUNNER_TEMP/screen.png" ;; esac
+          log="$RUNNER_TEMP/app.log"
+          xcrun simctl launch --console-pty "$SIM" com.jaemnani.photoSweep > "$log" 2>&1 &
+          for _ in $(seq 180); do
+            sleep 1
+            if [ ! -f "$RUNNER_TEMP/screen.png" ] && grep -q SCREENSHOT "$log"; then
+              xcrun simctl io "$SIM" screenshot "$RUNNER_TEMP/screen.png"
+            fi
+            grep -qE "All tests passed|Some tests failed" "$log" && break
           done
+          cat "$log"
+          grep -q "All tests passed" "$log"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
