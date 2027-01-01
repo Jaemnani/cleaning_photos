@@ -48,6 +48,11 @@ jobs:
           flutter build ios --simulator --debug -t integration_test/app_test.dart
           xcrun simctl install "$SIM" build/ios/iphonesimulator/Runner.app
           xcrun simctl privacy "$SIM" grant photos com.jaemnani.photoSweep
+          # simctl은 예전 방식의 허용만 적어 '전체 접근'으로 인정되지 않는다
+          tcc="$HOME/Library/Developer/CoreSimulator/Devices/$SIM/data/Library/TCC/TCC.db"
+          sqlite3 "$tcc" "UPDATE access SET auth_value = 2, auth_version = 2 WHERE client = 'com.jaemnani.photoSweep';"
+          sqlite3 "$tcc" "SELECT service, client, auth_value, auth_version FROM access WHERE client LIKE '%photoSweep%';"
+          xcrun simctl spawn "$SIM" launchctl kickstart -k system/com.apple.tccd || true
           xcrun simctl launch "$SIM" com.jaemnani.photoSweep
           result="$(xcrun simctl get_app_container "$SIM" com.jaemnani.photoSweep data)/Library/Application Support/result.txt"
           for _ in $(seq 300); do
@@ -64,6 +69,11 @@ jobs:
         run: |
           xcrun simctl io "$SIM" screenshot "$RUNNER_TEMP/screen.png"
           xcrun simctl spawn "$SIM" log show --last 6m --style compact --predicate 'process == "Runner"' | grep -iE "flutter|error|photo" | tail -60
+      - name: 화면을 로그로 (임시)
+        if: always()
+        run: |
+          sips -s format jpeg -s formatOptions 60 --resampleWidth 700 "$RUNNER_TEMP/screen.png" --out "$RUNNER_TEMP/s.jpg" > /dev/null
+          echo "IMG64:$(base64 < "$RUNNER_TEMP/s.jpg" | tr -d '\n' | fold -w 4000 | sed 's/^/B64:/' | tr '\n' ' ')" | tr ' ' '\n'
       - uses: actions/upload-artifact@v4
         if: always()
         with:
